@@ -1,0 +1,26 @@
+# Keep local PCB, mechanical files, work logs and build products outside Git.
+/*
+!/.gitignore
+!/README.md
+!/A4-INTEGRATION.md
+!/Recorder-R53.md
+!/BeanC3/
+!/BeanU585/
+!/Common/
+**/.vscode/
+**/build/
+**/Objects/
+**/Listings/
+**/firmware/
+*.exe
+*.wav
+*.log
+*.uvguix.*
+*.scvd
+*.old
+*.bin
+*.hex
+*.axf
+*.xlsx
+*.zip
+BeanU585/DebugConfig/*CIUx*

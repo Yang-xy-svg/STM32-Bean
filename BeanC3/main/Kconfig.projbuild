@@ -1,0 +1,10 @@
+menu "A4 integration"
+    config BEAN_A4_WIFI
+        bool "Allow A4 Wi-Fi transfer after confirming credentials and TCP format"
+        default n
+    config BEAN_A4_PORT
+        int "A4 TCP server port (0 disables)"
+        depends on BEAN_A4_WIFI
+        range 0 65535
+        default 0
+endmenu
