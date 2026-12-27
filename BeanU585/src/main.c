@@ -4,37 +4,59 @@
 #include "spi_link.h"
 #include "r53.h"
 #include "recorder.h"
+#include "power.h"
 #include <string.h>
 
 #define DMA_CH GPDMA1_Channel0
 volatile uint32_t power_led_enabled; // off by default
-volatile unsigned battery_mv, battery_adc_errors, vbus_present, charge_stat;
+volatile unsigned battery_mv, battery_adc_errors, vdda_mv, vbus_present, charge_stat;
 static volatile unsigned produced;
 volatile uint32_t led_enabled = 1; // Set to 0 in Watch for current measurements.
 
 static void led_write(bool active)
 {
     GPIOA->BSRR = ((active && led_enabled) ? LED_REC : LED_REC<<16) |
-        (power_led_enabled ? LED_PWR : LED_PWR<<16);
+        (recorder_pair_light(produced,power_led_enabled!=0) ? LED_PWR : LED_PWR<<16);
 }
 
-static void board_sample(void)
+static void board_sample(uint32_t now)
 {
-    static unsigned phase,enabled_at;
+    static uint32_t enabled_at;
+    static bool sampling, sampled;
     vbus_present=!(GPIOC->IDR&VBUS_N);
     charge_stat=(GPIOB->IDR&CHG_MASK)>>12;
-    if (!phase) {
+    power_inputs(now,vbus_present,charge_stat);
+    if (!sampling && (!sampled || now-enabled_at>=50)) {
         GPIOC->BSRR=BAT_EN;
-        enabled_at=produced;
+        enabled_at=now;
+        sampling=true;
+        return;
     }
-    // DMA production time, independent of how quickly queued frames drain.
-    if (phase==5 && produced-enabled_at<4) return;
-    if (phase==5) {
-        battery_mv=r53_battery_mv();
-        if (!battery_mv) ++battery_adc_errors;
-        GPIOC->BSRR=BAT_EN<<16;
+    if (!sampling || now-enabled_at<5) return; // divider settles for >=80 ms
+    unsigned rail;
+    battery_mv=r53_battery_mv(&rail);
+    vdda_mv=rail;
+    GPIOC->BSRR=BAT_EN<<16;
+    power_voltage(battery_mv);
+    battery_adc_errors=bean_power.adc_errors;
+    sampled=true;
+    sampling=false;
+}
+
+// Six observations spaced 20 ms apart. This completes the initial divider
+// settle and VBUS debounce before eMMC initialisation or U3 enable. SysTick
+// has no IRQ here and is handed over to emmc.c after the last sample.
+static void preflight(void)
+{
+    SysTick->LOAD=BEAN_SYSCLK_HZ/50u-1u;
+    SysTick->VAL=0;
+    SysTick->CTRL=SysTick_CTRL_CLKSOURCE_Msk|SysTick_CTRL_ENABLE_Msk;
+    board_sample(0);
+    for (unsigned i=1;i<=5;++i) {
+        while (!(SysTick->CTRL & SysTick_CTRL_COUNTFLAG_Msk)) {}
+        board_sample(i);
     }
-    if (++phase>=1500) phase=0;
+    SysTick->CTRL=0;
 }
 
 #define ERR_FLAGS (DMA_CSR_DTEF | DMA_CSR_ULEF | DMA_CSR_USEF | DMA_CSR_TOF)
@@ -61,9 +83,44 @@ void Reset_Handler(void)
     __main();
 }
 
+/* A watchdog reset normally preserves SRAM1, but releasing PWR_HOLD
+ * during reset can still cause a cold boot on a battery-only board. */
+__attribute__((section(".bss.retained"))) static volatile RestartLog restart_log;
+
+static void power_off(void)
+{
+    spi_link_release();
+    GPIOC->BSRR=BAT_EN<<16;
+    GPIOA->BSRR=(LED_PWR|LED_REC|PWR_HOLD)<<16;
+    __DSB();
+    __disable_irq();
+    for (;;) __WFI();
+}
+
+static void watchdog_start(void)
+{
+    bean_health.reset_flags=RCC->CSR;
+    RCC->CSR |= RCC_CSR_RMVF;
+    if (!power_allow_start(&restart_log,(bean_health.reset_flags & RCC_CSR_IWDGRSTF)!=0,
+                           (bean_health.reset_flags & RCC_CSR_BORRSTF)!=0)) {
+        // Three failed starts. Do not repeatedly power-cycle storage or radio.
+        fault=6;
+        GPIOA->BSRR=PWR_HOLD<<16;
+        __DSB();
+        for (;;) __WFI();
+    }
+    DBGMCU->APB1FZR1 |= DBGMCU_APB1FZR1_DBG_IWDG_STOP;
+    IWDG->KR=0xcccc;
+    IWDG->KR=0x5555;
+    IWDG->PR=6;  // LSI /256, nominal 16 s including boot and storage stalls
+    IWDG->RLR=1999;
+    while (IWDG->SR & (IWDG_SR_PVU|IWDG_SR_RVU)) {}
+    IWDG->KR=0xaaaa;
+}
+
 static void stop(uint32_t code)
 {
-    fault = code;
+    fault=restart_log.cause=code;
     led_write(false);
     __disable_irq();
     for (;;) __WFI();
@@ -81,8 +138,7 @@ static void dma_irq(void)
     if (next==tail) ++dropped_frames;
     else {
         __DMB();
-        if (!mdf_copy(queued[head]))
-            memcpy(queued[head],audio[produced&1u],sizeof audio[0]);
+        memcpy(queued[head],audio[produced&1u],sizeof audio[0]);
         __DMB();
         head=next;
         unsigned depth=(next+QUEUE-tail)%QUEUE;
@@ -95,7 +151,9 @@ __attribute__((used,section("RESET")))
 const uintptr_t vectors[16+128] = {
     [0] = 0x20030000u,
     [1] = (uintptr_t)Reset_Handler,
-    [2 ... 15+GPDMA1_Channel0_IRQn] = (uintptr_t)trap,
+    [2 ... 15+EXTI5_IRQn] = (uintptr_t)trap,
+    [16+EXTI5_IRQn] = (uintptr_t)spi_link_irq,
+    [17+EXTI5_IRQn ... 15+GPDMA1_Channel0_IRQn] = (uintptr_t)trap,
     [16+GPDMA1_Channel0_IRQn] = (uintptr_t)dma_irq,
     [17+GPDMA1_Channel0_IRQn ... 143] = (uintptr_t)trap
 };
@@ -132,7 +190,7 @@ static void clocks(void)
 }
 
 // Called with IRQs masked. A pending IRQ wakes WFI, then runs at full speed.
-// Both PDM filters use PLL1P upstream of HPRE. SPI is idle during WFI.
+// ADF uses PLL1P upstream of HPRE. SPI is idle during WFI.
 static void wait_for_event(void)
 {
     const uint32_t run = RCC->CFGR2;
@@ -156,10 +214,7 @@ static void start_audio(void)
     (void)RCC->AHB3ENR;
     RCC->AHB3SMENR |= RCC_AHB3SMENR_ADF1SMEN;
     // PB3 = ADF1_CCK0, PB4 = ADF1_SDI0. Use SWD without SWO/JTAG.
-    GPIOB->AFR[0] = (GPIOB->AFR[0] & ~(0xffu << 12)) | (0x33u << 12);
-    GPIOB->PUPDR &= ~(0xfu << 6);
-    GPIOB->OSPEEDR = (GPIOB->OSPEEDR & ~(3u << 6)) | (2u << 6);
-    GPIOB->MODER = (GPIOB->MODER & ~(0xfu << 6)) | (0xau << 6);
+    r53_mic_pins();
 
     // PLL1P / 1 / 8 = 3.072 MHz. LR grounded: mic drives on falling,
     // sample stream 0 on rising. Normal SPI mode uses the internal CCK0.
@@ -207,21 +262,38 @@ int main(void)
 {
     r53_gpio();
     led_write(false);
+    power_init();
+    watchdog_start();
     clocks();
+    preflight();
     if (!detector_init()) stop(1);
-    recorder_mount(); // keep detection available even without a filesystem
+    bool mount_attempted=power_can_write();
+    if (mount_attempted) recorder_mount();
     unsigned lost=0;
-    spi_link_init();
+    bool radio=power_can_transfer();
+    if (radio) spi_link_init();
     start_audio();
+    unsigned last_sample=0;
     unsigned warmup = 6; // discard 120 ms at microphone startup
     for (;;) {
         __disable_irq();
-        if (head == tail) wait_for_event();
+        if (head==tail && !spi_link_pending() && !storage_scan) wait_for_event();
         __enable_irq();
-        if (head == tail) continue;
-        if (lost!=dropped_frames) {
-            lost=dropped_frames;
-            recorder_overrun();
+        if (head==tail) {
+            // DMA IRQ always has priority. Serve exactly one ready edge or
+            // one blank-media read, then recheck the frame queue.
+            if (spi_link_pending()) {
+                spi_link_poll();
+                led_write(recording && !recording_paused);
+            } else if (storage_scan || storage_request==STORAGE_INIT_BLANK) {
+                recorder_provision_step(bean_power.docked && !(GPIOC->IDR&VBUS_N));
+            }
+            continue;
+        }
+        unsigned total_lost=dropped_frames;
+        if (lost!=total_lost) {
+            recorder_overrun(total_lost-lost);
+            lost=total_lost;
         }
         uint32_t flags=ADF1_Filter0->DFLTISR;
         if (flags & (MDF_DFLTISR_DOVRF | MDF_DFLTISR_RFOVRF)) stop(3);
@@ -232,14 +304,34 @@ int main(void)
         __DMB();
         if (warmup) --warmup;
         else {
-            board_sample();
-            if (recorder_key(!(GPIOA->IDR & KEY_N))) {
-                spi_link_release();
-                GPIOC->BSRR=BAT_EN<<16;
-                GPIOA->BSRR=(LED_PWR|LED_REC|PWR_HOLD)<<16;
-                __DSB();
-                __disable_irq();
-                for (;;) __WFI();
+            uint32_t now=produced;
+            if (last_sample!=now) {
+                last_sample=now;
+                board_sample(now+5u);
+                if (power_should_stop()) {
+                    if (radio) {
+                        spi_link_release();
+                        recorder_pair_clear();
+                        radio=false;
+                    }
+                    if (recording && !recorder_shutdown()) restart_log.cause=7;
+                    // VBUS may be present with an inhibited or failed charger.
+                    // Only wait for cell recovery on a healthy charge path.
+                    if (power_release_requested() && (GPIOA->IDR & KEY_N)) power_off();
+                } else {
+                    if (!mount_attempted && power_can_write()) {
+                        mount_attempted=true;
+                        recorder_mount();
+                    }
+                    if (!radio && power_can_transfer()) {
+                        spi_link_init();
+                        radio=true;
+                    }
+                }
+                if (recorder_key(!(GPIOA->IDR & KEY_N))) power_off();
+                recorder_service(now);
+                bean_health.audio_lost=dropped_frames;
+                bean_health.spi_errors=spi_errors;
             }
             if (normalize_adf_frame(queued[tail])) ++pcm_clip_frames;
             bool active=process_frame(queued[tail]);
@@ -247,10 +339,12 @@ int main(void)
         }
         __DMB();
         tail=(tail+1u)%QUEUE;
-        spi_link_poll();
-        mdf_record(recording && !recording_paused);
         // Reflect actual recording after detector, key and SPI handling.
         led_write(recording && !recording_paused);
-        ++frames;
+        if (++frames==1500) restart_log.failures=0;
+        // A busy SPI/IRQ loop alone must never keep the watchdog alive.
+        IWDG->KR=0xaaaa;
+        if (storage_request==STORAGE_INIT_BLANK && !storage_scan)
+            recorder_provision_step(bean_power.docked && !(GPIOC->IDR&VBUS_N));
     }
 }

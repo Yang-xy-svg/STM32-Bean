@@ -4,7 +4,8 @@ LR_FLASH 0x08000000 0x200000 {
         *(InRoot$$Sections)
         .ANY (+RO)
     }
-    RW_RAM 0x20000000 0x24000 { .ANY (+RW +ZI) }
+    RW_RAM 0x20000000 0x23FC0 { .ANY (+RW +ZI) }
+    RW_RETAIN 0x20023FC0 UNINIT 0x40 { main.o (.bss.retained) }
     ARM_LIB_HEAP 0x20024000 EMPTY 0x4000 {}
     ARM_LIB_STACK 0x20030000 EMPTY -0x8000 {}
 }

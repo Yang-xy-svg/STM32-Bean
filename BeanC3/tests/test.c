@@ -1,5 +1,6 @@
 #include <math.h>
 #include "recorder.h"
+#include "power.h"
 #include "../main/power_policy.h"
 #include <assert.h>
 #include <stdio.h>
@@ -17,6 +18,10 @@ static void check_power_policy(void)
     LinkPolicy policy;
     // Also exercise uptime beyond a 32-bit microsecond timer.
     const int64_t start = 9000000000LL;
+    assert(a4_poll_ms(start,start,false)==250);
+    assert(a4_poll_ms(start+6000000,start,false)==700);
+    assert(a4_poll_ms(start+6000000,start,true)==250);
+    assert(a4_poll_ms(start+6100000,start+6000000,false)==250);
     policy_begin(&policy, start);
     assert(policy_request(&policy, start+5999999, 24, 0)==LINK_WAIT);
     assert(policy_request(&policy, start+6000000, 24, 0)==LINK_IDLE);
@@ -84,7 +89,7 @@ static void check_auto_controls(void)
     assert(recording && command("REC_OFF"));
     recorder_frame(samples,80,true);
     assert(recording);
-    recorder_overrun();
+    recorder_overrun(1);
     recorder_frame(samples,80,true);
     assert(!recording && sd_error==100);
     recorder_frame(samples,40,false);
@@ -141,6 +146,10 @@ static void serve(void)
 
 int main(int argc, char **argv)
 {
+    power_init();
+    power_voltage(3800);
+    extern void check_transport(void);
+    check_transport();
     check_power_policy();
     check_frames();
     assert(!command("TIME:4294967296"));
@@ -204,6 +213,14 @@ int main(int argc, char **argv)
         put32(req+3,total);
         assert(recorder_request(BEAN_FILE,req,len,out)==3 && out[0]==5);
         if (exfat && argc==2 && !strcmp(argv[1],"serve")) serve();
+        if (exfat && argc==2 && !strcmp(argv[1],"sync")) {
+#ifdef _WIN32
+            _setmode(_fileno(stdin), _O_BINARY);
+            _setmode(_fileno(stdout), _O_BINARY);
+#endif
+            extern void serve_sync(void);
+            serve_sync();
+        }
         record_toggle=1;
         recorder_frame(samples,42,false);
         assert(recording);

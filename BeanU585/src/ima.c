@@ -1,6 +1,4 @@
 #include "ima.h"
-#include "protocol.h"
-#include <string.h>
 
 // Microsoft WAV IMA ADPCM mono. Independent blocks, low nibble first.
 static const int steps[89]={
@@ -11,24 +9,6 @@ static const int steps[89]={
     3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,
     15289,16818,18500,20350,22385,24623,27086,29794,32767
 };
-
-void ima_header(uint8_t *h, unsigned samples, unsigned bytes)
-{
-    memcpy(h,"RIFF",4);
-    put32(h+4,IMA_HEADER-8+bytes);
-    memcpy(h+8,"WAVEfmt ",8);
-    put32(h+16,20);
-    put32(h+20,0x00010011);
-    put32(h+24,IMA_RATE);
-    put32(h+28,IMA_RATE*IMA_BLOCK/IMA_SAMPLES);
-    put32(h+32,(4u<<16)|IMA_BLOCK);
-    put32(h+36,(IMA_SAMPLES<<16)|2u);
-    memcpy(h+40,"fact",4);
-    put32(h+44,4);
-    put32(h+48,samples);
-    memcpy(h+52,"data",4);
-    put32(h+56,bytes);
-}
 
 void ima_push(Ima *s, int x)
 {

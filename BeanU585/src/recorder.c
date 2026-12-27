@@ -1,6 +1,14 @@
 #include "recorder.h"
+#include "power.h"
 #include "ff.h"
+#include "diskio.h"
 #include "ima.h"
+#include "decimate.h"
+#include "pairing.h"
+#include "rtc_stamp.h"
+#ifndef BEAN_TEST_DISK
+#include "r53.h"
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,26 +18,105 @@
 static FATFS volume;
 static FIL file;
 static Ima ima;
-static unsigned seconds, ticks, clip_id, sound_db, samples, bytes;
+static Decimator decimator;
+static PairDisplay display;
+
+bool recorder_pair_light(uint32_t frame,bool normal)
+{
+    return pair_led(&display,frame,normal);
+}
+
+void recorder_pair_clear(void)
+{
+    display=(PairDisplay){0};
+}
+
+static BeanClock rtc;
+static unsigned clip_id, sound_db, samples, bytes;
 static char filename[48], temp_path[64], read_name[48];
 static bool gate_active, auto_recording;
 bool recording_paused;
 static unsigned remote_ticks, confirm_ticks;
-static bool key_request, saved;
+static bool key_request, saved, paste_mode;
+static DIR list_dir;
+static bool list_open;
+// A reset of U3, a cancelled list or an unplugged dock need not produce
+// another "next entry" call. Bound the lifetime of an abandoned cursor.
+// A live E0 transfer renews this on each read, including long recordings.
+enum { LIST_IDLE_FRAMES=180u*50u };
+static unsigned list_idle;
+
+/* Only local changes are queued. Commands issued by the peer are replied to
+ * directly. Carry the actual filename even if a new recording has begun. */
+typedef struct {
+    uint8_t op, value;
+    uint32_t size, duration;
+    char name[32];
+} LocalEvent;
+enum { EVENT_SLOTS=8 };
+static LocalEvent events[EVENT_SLOTS];
+static unsigned event_head,event_count;
+volatile unsigned event_overflow;
+static unsigned double_wait;
+
+static void local_event(uint8_t op,uint8_t value)
+{
+    if (!remote_ticks) return;
+    if (event_count==EVENT_SLOTS) {
+        ++event_overflow;
+        event_head=(event_head+1)%EVENT_SLOTS;
+        --event_count;
+    }
+    LocalEvent *ev=&events[(event_head+event_count++)%EVENT_SLOTS];
+    ev->op=op;
+    ev->value=value;
+    if (op==0x1d) {
+        ev->size=IMA_HEADER+bytes;
+        ev->duration=samples/IMA_RATE;
+        memcpy(ev->name,filename,strlen(filename)+1);
+    }
+}
+
+static void end_listing(void)
+{
+    if (list_open) f_closedir(&list_dir);
+    list_open=false;
+}
 
 static bool finish(void);
+static bool own_name(const char *name);
+enum { SEGMENT_SAMPLES=3600u*IMA_RATE };
+volatile uint32_t storage_request, storage_sector, storage_sectors;
+volatile unsigned storage_scan, storage_result;
+volatile unsigned storage_retries, storage_recovered, storage_skipped;
+volatile unsigned storage_last_error, recording_segments;
+static uint32_t next_mount;
+static unsigned backoff;
+static bool retry_needed;
+
 
 // SW1 also starts the regulator. Require a stable release after boot.
 // Decide on release so a shutdown press cannot first start another file.
 bool recorder_key(bool pressed)
 {
     static unsigned down, up;
-    static bool armed;
-    if (remote_ticks) --remote_ticks;
+    static bool armed, held_paste, expired;
+    if (remote_ticks && !--remote_ticks) {
+        if (down && held_paste) expired=true;
+        paste_mode=false;
+        double_wait=event_head=event_count=0;
+        key_request=false;
+        confirm_ticks=0;
+    }
+    if (double_wait) --double_wait;
     if (confirm_ticks && !--confirm_ticks) key_request=false;
     if (pressed) {
         up=0;
-        if (armed && down<250) ++down;
+        if (armed && down<250) {
+            if (!down) { held_paste=paste_mode; expired=false; }
+            ++down;
+            if (down==40 && held_paste && paste_mode && !expired) local_event(0x45,1);
+        }
         return false;
     }
     if (down<3) down=0;
@@ -37,7 +124,15 @@ bool recorder_key(bool pressed)
     armed=true;
     unsigned held=down;
     down=0;
-    if (held>=250) return finish();
+    if (held>=250) return recorder_shutdown();
+    // A lost link must never convert a paste gesture into a recording.
+    if (!held || expired || held_paste!=paste_mode) return false;
+    if (held_paste) {
+        if (held>=40) { local_event(0x45,2); double_wait=0; }
+        else if (held>=3 && double_wait) { local_event(0x45,3); double_wait=0; }
+        else if (held>=3) double_wait=20;
+        return false;
+    }
     if (held>=100 && remote_ticks && !recording) {
         key_request=true;
         confirm_ticks=250;
@@ -50,26 +145,207 @@ volatile unsigned sd_mounted, sd_error, recording, record_toggle, recorded_sampl
 static bool check(FRESULT r)
 {
     if (r==FR_OK) return true;
-    sd_error=(unsigned)r;
-    sd_mounted=recording=0;
+    sd_error=storage_last_error=(unsigned)r;
+    // FR_DENIED includes a full directory. Keep existing audio readable
+    // so the owner can export and free space without a power cycle.
+    if (r!=FR_DENIED && r!=FR_WRITE_PROTECTED && r!=FR_EXIST) sd_mounted=0;
+    recording=0;
+    list_open=false;
     recording_paused=false;
     read_name[0]=0;
+    retry_needed=(r==FR_DISK_ERR || r==FR_NOT_READY || r==FR_TIMEOUT ||
+                  r==FR_INVALID_OBJECT || r==FR_INT_ERR);
     return false;
+}
+
+/* Recover only names and RIFF format written by this firmware. Never replace a
+ * published recording, and never infer audio beyond FatFs's durable file size.
+ * Require an intact ADPCM format and plausible first/last complete blocks.
+ * An interrupted header update may leave old lengths, including zero. */
+static FRESULT recover_one(const char *name, FSIZE_t length)
+{
+    char src[64], dst[64], wav[32];
+    size_t len=strlen(name);
+    if (len<24 || len>28 || strcmp(name+len-4,".tmp")) return FR_OK;
+    memcpy(wav,name,len+1);
+    memcpy(wav+len-3,"wav",3);
+    if (!own_name(wav)) return FR_OK;
+    snprintf(src,sizeof src,PREFIX "%s",name);
+    snprintf(dst,sizeof dst,PREFIX "%s",wav);
+    FRESULT r=f_stat(dst,NULL);
+    if (r!=FR_OK && r!=FR_NO_FILE) return r;
+    if (r==FR_OK || length<IMA_HEADER+IMA_BLOCK ||
+        length>IMA_HEADER+((SEGMENT_SAMPLES+IMA_SAMPLES-1)/IMA_SAMPLES)*IMA_BLOCK) {
+        ++storage_skipped;
+        return FR_OK;
+    }
+    r=f_open(&file,src,FA_READ|FA_WRITE);
+    if (r!=FR_OK) return r;
+    uint8_t h[IMA_HEADER], expect[IMA_HEADER], block[4];
+    UINT got=0, written=0;
+    unsigned blocks=(unsigned)(length-IMA_HEADER)/IMA_BLOCK;
+    unsigned valid=blocks*IMA_BLOCK;
+    bool ok=false;
+    ima_header(expect,0,0);
+    r=f_read(&file,h,sizeof h,&got);
+    if (r!=FR_OK || got!=sizeof h || memcmp(h,expect,4) ||
+        memcmp(h+8,expect+8,40) || memcmp(h+52,"data",4)) goto close_file;
+    for (unsigned i=0;i<2;i++) {
+        r=f_lseek(&file,IMA_HEADER+(i ? valid-IMA_BLOCK:0));
+        if (r!=FR_OK) goto close_file;
+        r=f_read(&file,block,sizeof block,&got);
+        if (r!=FR_OK || got!=sizeof block || block[2]>88 || block[3]) goto close_file;
+    }
+    unsigned fact=get32(h+48);
+    if (get32(h+56)!=valid || fact<=(blocks-1)*IMA_SAMPLES || fact>blocks*IMA_SAMPLES)
+        fact=blocks*IMA_SAMPLES;
+    if (fact>SEGMENT_SAMPLES) fact=SEGMENT_SAMPLES;
+    ima_header(expect,fact,valid);
+    if (length>IMA_HEADER+valid) {
+        r=f_lseek(&file,IMA_HEADER+valid);
+        if (r==FR_OK) r=f_truncate(&file);
+        if (r!=FR_OK) goto close_file;
+    }
+    if (memcmp(expect,h,sizeof h)) {
+        r=f_lseek(&file,0);
+        if (r==FR_OK) r=f_write(&file,expect,sizeof expect,&written);
+        if (r==FR_OK && written!=sizeof expect) r=FR_DENIED;
+        if (r!=FR_OK) goto close_file;
+    }
+    r=f_sync(&file);
+    ok=r==FR_OK;
+close_file:
+    {
+        FRESULT close_result=f_close(&file);
+        if (r!=FR_OK) return r;
+        if (close_result!=FR_OK) return close_result;
+    }
+    if (!ok) { ++storage_skipped; return FR_OK; }
+    r=f_rename(src,dst);
+    if (r==FR_OK) ++storage_recovered;
+    return r;
 }
 
 bool recorder_mount(void)
 {
-    if (recording) return false;
+    // Mount may create the directory and repair interrupted files.
+    if (recording || storage_scan || !power_can_write()) return false;
+    end_listing();
     if (read_name[0]) f_close(&file);
     read_name[0]=0;
     sd_mounted=sd_error=0;
+    retry_needed=false;
     if (!check(f_mount(&volume,"0:",1))) return false;
     FRESULT r=f_mkdir(FOLDER);
     if (r!=FR_EXIST && !check(r)) return false;
     DIR dir;
+    FILINFO item;
     if (!check(f_opendir(&dir,FOLDER))) return false;
-    sd_mounted=check(f_closedir(&dir));
-    return sd_mounted!=0;
+    storage_skipped=0;
+    uint32_t latest=0;
+    for (;;) {
+        r=f_readdir(&dir,&item);
+        if (r!=FR_OK || !item.fname[0]) break;
+        if (item.fattrib & (AM_DIR|AM_RDO)) continue;
+        if (item.fsize>=IMA_HEADER+IMA_BLOCK && own_name(item.fname)) {
+            uint64_t stamp=0;
+            for (unsigned i=0;i<10;++i) stamp=stamp*10u+(item.fname[i]-'0');
+            if (stamp<=UINT32_MAX && stamp>latest) latest=(uint32_t)stamp;
+        }
+        r=recover_one(item.fname,item.fsize);
+        if (r==FR_DENIED || r==FR_WRITE_PROTECTED || r==FR_EXIST) {
+            storage_last_error=(unsigned)r;
+            ++storage_skipped;
+            continue;
+        }
+        if (r!=FR_OK) break;
+    }
+    FRESULT closed=f_closedir(&dir);
+    if (!check(r) || !check(closed)) return false;
+    time_restore(&rtc);
+    time_from_name(&rtc,latest);
+    backoff=0;
+    sd_mounted=1;
+    return true;
+}
+
+/* One attempt after 2 s, doubling to a 32 s ceiling. No format on failure.
+ * "frame" is the DMA producer count, including frames lost under load. */
+void recorder_service(uint32_t frame)
+{
+    if (power_should_stop()) {
+        recorder_shutdown();
+        return;
+    }
+    if (!power_can_write()) return;
+    if (recording || storage_scan) return;
+    if (sd_mounted) {
+        if (rtc.pending && !list_open && power_can_transfer() &&
+            (!rtc.retry_at || (int32_t)(rtc.seconds-rtc.retry_at)>=0))
+            time_store(&rtc);
+        return;
+    }
+    if (!retry_needed) return;
+    if (!backoff) { backoff=100; next_mount=frame+backoff; return; }
+    if ((int32_t)(frame-next_mount)<0) return;
+    ++storage_retries;
+    if (!recorder_mount()) {
+        if (backoff<1600) backoff*=2;
+        next_mount=frame+backoff;
+    }
+}
+
+/* Only for a verified NEW device, armed locally using SWD, on external power.
+ * One sector per idle pass keeps audio/keys/watchdog live. Any foreign byte,
+ * loss of input, cancellation or read failure aborts before the first write.
+ * 1 scanning, 2 ready, 3 interlock, 4 nonblank, 5 disk error, 6 mkfs error. */
+static bool provision_ready(bool external)
+{
+    if (!external || !power_external_ready() || !power_can_transfer() ||
+        storage_request!=STORAGE_INIT_BLANK)
+        return false;
+#ifndef BEAN_TEST_DISK
+    // Recheck the physical interlock after the last blocking sector read.
+    if ((GPIOC->IDR & VBUS_N) || !(GPIOB->IDR & (1u<<12))) return false;
+#endif
+    return true;
+}
+
+void recorder_provision_step(bool external)
+{
+    static BYTE erased;
+    if (!storage_scan && storage_request!=STORAGE_INIT_BLANK) return;
+    if (!provision_ready(external) || recording ||
+        sd_mounted || sd_error!=FR_NO_FILESYSTEM) {
+        storage_result=3;
+        goto done;
+    }
+    if (!storage_scan) {
+        LBA_t count=0;
+        if (disk_initialize(0) || disk_ioctl(0,GET_SECTOR_COUNT,&count)!=RES_OK ||
+            count<65536u) { storage_result=5; goto done; }
+        storage_sector=0;
+        storage_sectors=count;
+        storage_scan=storage_result=1;
+    }
+    BYTE work[2048];
+    if (disk_read(0,work,storage_sector,1)!=RES_OK) { storage_result=5; goto done; }
+    if (!storage_sector) erased=work[0];
+    if (erased!=0 && erased!=0xff) { storage_result=4; goto done; }
+    for (unsigned i=0;i<512;i++) {
+        if (work[i]!=erased) { storage_result=4; goto done; }
+    }
+    if (++storage_sector<storage_sectors) return;
+    /* FAT32, unpartitioned user area. 32 KiB clusters on the R5.3 4 GB part. */
+    MKFS_PARM opts={FM_FAT32|FM_SFD,2,1,0,storage_sectors>=5000000u ? 32768u:512u};
+    if (!provision_ready(external)) { storage_result=3; goto done; }
+    FRESULT result=f_mkfs("0:",&opts,work,sizeof work);
+    storage_scan=storage_request=0;
+    if (!check(result)) { storage_result=6; return; }
+    storage_result=recorder_mount() ? 2:5;
+    return;
+done:
+    storage_scan=storage_request=0;
 }
 
 static bool write_all(const void *data, unsigned size)
@@ -77,26 +353,45 @@ static bool write_all(const void *data, unsigned size)
     UINT written=0;
     if (!check(f_write(&file,data,size,&written))) return false;
     if (written==size) return true;
-    f_close(&file);
-    return check(FR_DENIED); // includes full volume
+    if (!check(f_close(&file))) return false;
+    /* A full disk is still readable. Keep list, read and delete operational.
+     * An empty header created on a full disk must not consume a new long
+     * filename on every retry. Preserve any file with a complete audio block. */
+    if (!bytes && !check(f_unlink(temp_path))) return false;
+    recording=0;
+    recording_paused=false;
+    sd_error=storage_last_error=FR_DENIED;
+    return false;
 }
 
 static bool checkpoint(void)
 {
+    // bytes counts only complete, live blocks. Persist a padded COPY at
+    // the tail, then rewind to let the live encoder overwrite it on resume.
+    // 'fact' counts real samples only, including the first short frame.
+    unsigned durable=bytes;
+    if (ima.used) {
+        Ima tail=ima;
+        while (tail.used<IMA_SAMPLES) ima_push(&tail,tail.prediction);
+        if (!write_all(tail.block,IMA_BLOCK)) return false;
+        durable+=IMA_BLOCK;
+    }
     uint8_t header[IMA_HEADER];
-    ima_header(header,samples-ima.used,bytes);
+    ima_header(header,samples,durable);
     return check(f_lseek(&file,0)) && write_all(header,sizeof header)
         && check(f_lseek(&file,IMA_HEADER+bytes)) && check(f_sync(&file));
 }
 
-static bool begin(bool automatic)
+static bool begin_segment(bool automatic,bool continued)
 {
+    if (!power_can_write()) return false;
     if (recording) {
         // REC_ON takes over the current file without dropping audio.
         if (!automatic) auto_recording=recording_paused=false;
         return true;
     }
     if (!sd_mounted) return false;
+    end_listing();
     saved=false;
     if (read_name[0] && !check(f_close(&file))) return false;
     read_name[0]=0;
@@ -104,7 +399,7 @@ static bool begin(bool automatic)
     // existing recording. Only closed, finalised files appear in BLE listings.
     char path[64];
     for (;;) {
-        snprintf(filename,sizeof filename,"%010u-tf-%06u.wav",seconds,++clip_id);
+        snprintf(filename,sizeof filename,"%010u-tf-%06u.wav",(unsigned)rtc.seconds,++clip_id);
         snprintf(path,sizeof path,PREFIX "%s",filename);
         FRESULT r=f_stat(path,NULL);
         if (r==FR_OK) continue;
@@ -117,6 +412,7 @@ static bool begin(bool automatic)
         break;
     }
     memset(&ima,0,sizeof ima);
+    if (!continued) decimator.primed=false;
     sd_error=0;
     recorded_samples=samples=bytes=0;
     uint8_t header[IMA_HEADER];
@@ -128,6 +424,11 @@ static bool begin(bool automatic)
     recording_paused=false;
     recording=1;
     return true;
+}
+
+static bool begin(bool automatic)
+{
+    return begin_segment(automatic,false);
 }
 
 static bool flush_block(void)
@@ -142,18 +443,16 @@ static bool flush_block(void)
 static bool finish(void)
 {
     if (!recording) return true;
+    bool synced=recording_paused;
     recording_paused=false;
     if (!samples) {
         if (!check(f_close(&file)) || !check(f_unlink(temp_path))) return false;
         recording=0;
         return true;
     }
-    if (ima.used) {
-        // Hold last predictor for the padded tail. fact excludes padding.
-        while (ima.used<IMA_SAMPLES) ima_push(&ima,ima.prediction);
-        if (!flush_block()) return false;
-    }
-    if (!checkpoint() || !check(f_close(&file))) return false;
+    // A successful pause already synced the exact final image.
+    if ((!synced && !checkpoint()) || !check(f_close(&file))) return false;
+    if (ima.used) bytes+=IMA_BLOCK;
     char path[64];
     snprintf(path,sizeof path,PREFIX "%s",filename);
     if (!check(f_rename(temp_path,path))) return false;
@@ -164,32 +463,58 @@ static bool finish(void)
 
 void recorder_frame(const int32_t *words, float level, bool active)
 {
-    // Trigger only once per detector session. A manual stop, card error or
-    // recording limit must not reopen a file on the very next audio frame.
+    // Do not restart automatically after a manual stop or media error.
     bool rising=active && !gate_active;
     gate_active=active;
     sound_db=level>0 ? (unsigned)(level+0.5f) : 0;
-    if (++ticks==50) { ++seconds; ticks=0; }
+    time_tick(&rtc);
+    if (list_open && ++list_idle>=LIST_IDLE_FRAMES) end_listing();
+    if (power_should_stop()) {
+        recorder_shutdown();
+        return;
+    }
     if (record_toggle) {
         record_toggle=0;
-        if (recording) finish();
-        else begin(false);
-    } else if (rising && !recording) begin(true);
+        if (recording) {
+            if (finish() && saved) local_event(0x1d,0);
+        } else if (begin(false)) local_event(0x1b,0);
+    } else if (rising && !recording && begin(true)) local_event(0x1b,0);
     if (!recording || recording_paused) return;
-    // Preserve the original 48->16 kHz averaging and unity recording gain.
+    // Rotate immediately before the first frame of the new segment. A stop
+    // exactly at the boundary must not create an empty successor.
+    if (samples>=SEGMENT_SAMPLES) {
+        bool automatic=auto_recording;
+        if (!finish() || !begin_segment(automatic,true)) return;
+        ++recording_segments;
+    }
     for (unsigned i=0;i<960;i+=3) {
-        int sum=(words[i]>>8)+(words[i+1]>>8)+(words[i+2]>>8);
-        ima_push(&ima,sum/(3*256));
+        ima_push(&ima,decimate3(&decimator,words+i));
         ++samples;
         if (ima.used==IMA_SAMPLES && !flush_block()) return;
     }
     recorded_samples=samples;
     // Include the last 20 ms so a 250-frame timeout saves exactly 5 s.
-    if ((auto_recording && !active) || samples>=IMA_RATE*3600u) finish();
+    if (auto_recording && !active && finish() && saved) local_event(0x1d,0);
 }
 
-void recorder_overrun(void)
+bool recorder_shutdown(void)
 {
+    record_toggle=0;
+    key_request=false;
+    confirm_ticks=0;
+    bool ok=finish();
+    if (ok && sd_mounted && !storage_scan && rtc.state!=TIME_UNKNOWN &&
+        rtc.saved!=rtc.seconds && power_can_transfer()) {
+        end_listing();
+        time_store(&rtc);
+    }
+    return ok;
+}
+
+void recorder_overrun(uint32_t dropped)
+{
+    // Audio gaps stop this recording, but elapsed wall time keeps advancing.
+    time_advance(&rtc,dropped);
     if (recording) {
         finish();
         if (!sd_error) sd_error=100; // incomplete session, never hide gaps
@@ -205,8 +530,7 @@ static bool control(const uint8_t *data, size_t n)
     if (!strcmp(cmd,"REC_ON")) return begin(false);
     if (!strcmp(cmd,"REC_OFF")) return finish();
     if (!strncmp(cmd,"TIME:",5)) {
-        seconds=(unsigned)strtoul(cmd+5,NULL,10);
-        ticks=0;
+        return time_set(&rtc,(uint32_t)strtoul(cmd+5,NULL,10));
     } else if (!strncmp(cmd,"VAD_DB:",7)) {
         threshold_db=(unsigned)strtoul(cmd+7,NULL,10);
     } else return false;
@@ -218,11 +542,21 @@ static size_t status_json(uint8_t *out)
     int n=snprintf((char *)out,VALUE_MAX,
         "{\"record\":\"%s\",\"sdcard\":\"%s\",\"storage\":\"eMMC\",\"sd_error\":%u,"
         "\"wifi_state\":\"OFF\",\"sound_db\":%u,\"vad_db\":%u,\"gate\":%u,"
-        "\"record_seg\":%u,\"record_sec\":%u,\"record_bytes\":%u,\"record_file\":\"%s\"}",
+        "\"record_seg\":%u,\"record_sec\":%u,\"record_bytes\":%u,\"record_file\":\"%s\","
+        "\"mv\":%u,\"soc\":%d,\"vbus\":%u,\"stat\":%u,\"charge\":%u,\"low\":%u,"
+        "\"last_io\":%u,\"lost\":%lu,\"spi_err\":%lu,\"reset\":%lu,"
+        "\"time_state\":%u,\"full_hint\":%u,"
+        "\"wd\":%u,\"fault\":%u,\"chg_err\":%u,\"adc_err\":%lu,\"recovered\":%u,\"dock_seq\":%lu}",
         recording ? (recording_paused ? "PAUSED":"ON"):"OFF",sd_mounted ? "MOUNTED":"NONE",sd_error,
         sound_db,threshold_db,gate_active ? 1u:0u,recording ? 1u:0u,
-        recording ? samples/IMA_RATE:0u,recording ? bytes+IMA_HEADER:0u,
-        recording ? filename:"");
+        recording ? samples/IMA_RATE:0u,
+        recording ? bytes+IMA_HEADER+(recording_paused && ima.used ? IMA_BLOCK:0u):0u,
+        recording ? filename:"",bean_power.mv,bean_power.valid ? (int)bean_power.percent:-1,
+        (unsigned)bean_power.docked,bean_power.raw_stat,bean_power.charge,(unsigned)bean_power.low,
+        storage_last_error,(unsigned long)bean_health.audio_lost,(unsigned long)bean_health.spi_errors,
+        (unsigned long)bean_health.reset_flags,rtc.state,(unsigned)bean_power.full_hint,
+        watchdog_boots,previous_fault,(unsigned)bean_power.charger_fault,
+        (unsigned long)bean_power.adc_errors,storage_recovered,(unsigned long)bean_power.dock_changes);
     return n>0 && n<VALUE_MAX ? (size_t)n:0;
 }
 
@@ -247,6 +581,7 @@ static bool next_file(const char *after, char *best, unsigned *total)
         if (r!=FR_OK) { f_closedir(&dir); return check(r); }
         if (!item.fname[0]) break;
         if ((item.fattrib & AM_DIR) || !own_name(item.fname) || item.fsize<IMA_HEADER ||
+            item.fsize>UINT32_MAX ||
             strcmp(item.fname,after)<=0 || (best[0] && strcmp(item.fname,best)>=0)) continue;
         strcpy(best,item.fname);
         *total=(unsigned)item.fsize;
@@ -260,6 +595,10 @@ static size_t file_request(const uint8_t *req, size_t len, uint8_t *out)
     out[1]=req[1]; out[2]=req[2];
     out[0]=recording ? 2:5;
     if (recording || !sd_mounted) return 3;
+    if (req[0]==2 && !power_can_transfer()) {
+        if (bean_power.low) out[0]=6; // ADC unavailable is not "low battery"
+        return 3;
+    }
     char name[81];
     memcpy(name,req+7,len-7);
     name[len-7]=0;
@@ -283,9 +622,11 @@ static size_t file_request(const uint8_t *req, size_t len, uint8_t *out)
             if (r==FR_NO_FILE || !check(r)) return 3;
             strcpy(read_name,name);
         }
+        if (f_size(&file)>UINT32_MAX) return 3;
         total=(unsigned)f_size(&file);
-        if (offset>=total || !check(f_lseek(&file,offset)) ||
+        if (offset>=total || (f_tell(&file)!=offset && !check(f_lseek(&file,offset))) ||
             !check(f_read(&file,out+15,480,&n)) || !n) return 3;
+        if (list_open) list_idle=0;
         out[0]=0;
     }
     put32(out+3,offset);
@@ -294,55 +635,149 @@ static size_t file_request(const uint8_t *req, size_t len, uint8_t *out)
     return 15+n;
 }
 
+// One directory traversal per A4 list. Legacy BEAN_FILE still provides
+// the existing lexicographic "after" semantics for the older Android App.
+// Return [status, size, duration, name] in one slot, with no open audio FIL.
+static size_t list_entry(bool first,uint8_t *out)
+{
+    out[0]=recording ? 2:5;
+    if (recording || !sd_mounted) return 1;
+    if (first) {
+        end_listing();
+        if (!check(f_opendir(&list_dir,FOLDER))) return 1;
+        list_open=true;
+    }
+    if (!list_open) return 1;
+    list_idle=0;
+    FILINFO item;
+    for (;;) {
+        if (!check(f_readdir(&list_dir,&item))) return 1;
+        if (!item.fname[0]) {
+            end_listing();
+            out[0]=1;
+            return 1;
+        }
+        if ((item.fattrib&AM_DIR) || !own_name(item.fname) ||
+            item.fsize<IMA_HEADER || item.fsize>UINT32_MAX) continue;
+        char path[64];
+        snprintf(path,sizeof path,PREFIX "%.28s",item.fname);
+        FIL meta;
+        if (!check(f_open(&meta,path,FA_READ))) return 1;
+        uint8_t h[IMA_HEADER];
+        UINT got=0;
+        FRESULT read_result=f_read(&meta,h,sizeof h,&got);
+        FRESULT closed=f_close(&meta);
+        if (!check(read_result) || !check(closed)) return 1;
+        if (!bean_wav_header_ok(h,got,(uint32_t)item.fsize)) continue;
+        size_t len=strlen(item.fname);
+        out[0]=0;
+        put32(out+1,(uint32_t)item.fsize);
+        put32(out+5,get32(h+48)/IMA_RATE);
+        memcpy(out+9,item.fname,len);
+        return 9+len;
+    }
+}
+
+static size_t poll_local(uint8_t *out)
+{
+    remote_ticks=75;
+    out[0]=out[1]=0;
+    out[2]=!recording ? 0 : recording_paused ? 2:1;
+    if (key_request) {
+        key_request=false;
+        out[1]=0x30;
+        return 3;
+    }
+    if (event_count) {
+        LocalEvent *ev=&events[event_head];
+        event_head=(event_head+1)%EVENT_SLOTS;
+        --event_count;
+        out[1]=ev->op;
+        if (ev->op==0x45) { out[3]=ev->value; return 4; }
+        if (ev->op!=0x1d) return 3;
+        put32(out+3,ev->size);
+        put32(out+7,ev->duration);
+        size_t len=strlen(ev->name);
+        memcpy(out+11,ev->name,len);
+        return 11+len;
+    }
+    if (!recording && saved) {
+        put32(out+3,IMA_HEADER+bytes);
+        put32(out+7,samples/IMA_RATE);
+        size_t len=strlen(filename);
+        memcpy(out+11,filename,len);
+        return 11+len;
+    }
+    return 3;
+}
+
 // Private SPI operations. The C3 handles BLE framing and virtual root paths.
 // Every response begins with an explicit status, never acknowledge failed I/O.
 static size_t a4_request(const uint8_t *p, size_t n, uint8_t *out)
 {
     out[0]=1;
     if (!n || n>REQUEST_MAX) return 1;
+    if (p[0]==5 && n==2 && p[1]<=1) return list_entry(p[1],out);
+    if (p[0]==0x30 && n==3 && (p[1]==0xa4 || p[1]==0xa5) && p[2]<=1) {
+        // A4 starts a fresh session. A5 refreshes after long transfers,
+        // preserving queued events while a live session is still polling.
+        if (p[1]==0xa4 || !remote_ticks) {
+            event_head=event_count=double_wait=confirm_ticks=0;
+            key_request=false;
+            paste_mode=p[2]!=0;
+        }
+        return poll_local(out);
+    }
     if (p[0]==0x30 && n==2 && p[1]<=1 && confirm_ticks && !key_request) {
         confirm_ticks=0;
         out[0]=(!p[1] || begin(false)) ? 0:1;
         return 1;
     }
     if (p[0]==0x12) {
-        if (!sd_mounted || recording || n<2 || n>29 || memchr(p+1,0,n-1)) return 1;
+        if (!power_can_write() || !sd_mounted || recording || n<2 ||
+            n>29 || memchr(p+1,0,n-1)) return 1;
         char name[29],path[64];
         memcpy(name,p+1,n-1);
         name[n-1]=0;
         if (!own_name(name)) return 1;
         snprintf(path,sizeof path,PREFIX "%s",name);
         FILINFO info;
-        if (f_stat(path,&info)!=FR_OK || (info.fattrib & (AM_DIR|AM_RDO))) return 1;
+        FRESULT found=f_stat(path,&info);
+        if (found==FR_NO_FILE || !check(found) || (info.fattrib & (AM_DIR|AM_RDO))) return 1;
         if (!strcmp(name,read_name)) {
             if (!check(f_close(&file))) return 1;
             read_name[0]=0;
         }
-        out[0]=f_unlink(path)==FR_OK ? 0:1;
+        end_listing();
+        out[0]=check(f_unlink(path)) ? 0:1;
+        if (!out[0] && !strcmp(name,filename)) saved=false;
         return 1;
     }
     if (p[0]==0x13 && n==5) {
-        seconds=get32(p+1);
-        ticks=0;
-        out[0]=0;
+        out[0]=time_set(&rtc,get32(p+1)) ? 0:1;
         return 1;
     }
     if (n!=1) return 1;
     switch (p[0]) {
-    case 0x30: // C3 requests local key events when A4 is active
-        remote_ticks=75;
+    case 0x01:
+        if (!bean_power.valid || bean_power.sample_bad) return 1;
         out[0]=0;
-        out[1]=key_request ? 0x30:0;
-        key_request=false;
-        out[2]=!recording ? 0 : recording_paused ? 2:1;
-        if (!recording && saved) {
-            put32(out+3,IMA_HEADER+bytes);
-            put32(out+7,samples/IMA_RATE);
-            size_t len=strlen(filename);
-            memcpy(out+11,filename,len);
-            return 11+len;
-        }
+        out[1]=(uint8_t)bean_power.percent;
+        out[2]=(uint8_t)bean_power.charge;
         return 3;
+    case 0xe0: // Private sync admission. VBUS is debounced in power_inputs.
+        out[0]=0;
+        out[1]=bean_power.docked;
+        out[2]=recording ? 2 : !sd_mounted ? 3 :
+               (!power_can_transfer() || bean_power.charger_fault) ? 1 : 0;
+        put32(out+3,bean_power.dock_changes);
+        return 7;
+    case 0x0b: // Internal admission check. A4 0B is sent device-to-phone only.
+        out[0]=0;
+        out[1]=power_can_transfer() ? 0 : bean_power.low ? 1:2;
+        return 2;
+    case 0x30:
+        return poll_local(out);
     case 0x1a:
         out[0]=0;
         out[1]=!recording ? 0 : recording_paused ? 2:1;
@@ -352,6 +787,8 @@ static size_t a4_request(const uint8_t *p, size_t n, uint8_t *out)
         break;
     case 0x1c:
         if (!recording) return 1;
+        // Do not acknowledge a pause before its last real sample is synced.
+        if (!recording_paused && samples && !checkpoint()) return 1;
         auto_recording=false;
         recording_paused=true;
         break;
@@ -359,18 +796,19 @@ static size_t a4_request(const uint8_t *p, size_t n, uint8_t *out)
         if (!recording || !finish()) return 1;
         break;
     case 0x1e:
-        if (!recording || !check(f_close(&file)) || !check(f_unlink(temp_path))) return 1;
+        if (!power_can_write() || !recording ||
+            !check(f_close(&file)) || !check(f_unlink(temp_path))) return 1;
         recording=0;
         recording_paused=false;
         break;
     case 0x1f:
-        if (!recording || !recording_paused) return 1;
+        if (!power_can_write() || !recording || !recording_paused) return 1;
         recording_paused=false;
         break;
     case 0x2e: {
         FATFS *fs;
         DWORD free_clusters;
-        if (!sd_mounted || recording || f_getfree("0:",&free_clusters,&fs)!=FR_OK) return 1;
+        if (!sd_mounted || recording || !check(f_getfree("0:",&free_clusters,&fs))) return 1;
         // KiB, rounded down after multiplication (512-byte sectors).
         put32(out+1,(uint32_t)((uint64_t)(fs->n_fatent-2)*fs->csize/2));
         put32(out+5,(uint32_t)((uint64_t)free_clusters*fs->csize/2));
@@ -385,6 +823,14 @@ static size_t a4_request(const uint8_t *p, size_t n, uint8_t *out)
 
 size_t recorder_request(uint8_t op, const uint8_t *data, size_t n, uint8_t *out)
 {
+    if (op==BEAN_PAIR) {
+        if (!n) recorder_pair_clear();
+        else if (n==4 && get32(data)<1000000u && !power_should_stop())
+            display=(PairDisplay){.active=true,.code=get32(data)};
+        else { out[0]=1; return 1; }
+        out[0]=0;
+        return 1;
+    }
     if (op==BEAN_A4) return a4_request(data,n,out);
     if (op==BEAN_STATUS && n==0) return status_json(out);
     if (op==BEAN_CONTROL) { out[0]=control(data,n) ? 0:1; return 1; }

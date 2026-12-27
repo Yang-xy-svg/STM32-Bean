@@ -9,6 +9,7 @@
 #include "esp_pm.h"
 #include "esp_random.h"
 #include "esp_timer.h"
+#include "soc/rtc.h"
 #include "nvs_flash.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
@@ -19,7 +20,7 @@
 
 void ble_store_config_init(void);
 static const char *TAG = "BeanC3";
-static char name[24];
+static char name[A4_NAME_BYTES+1];
 static uint8_t addr_type;
 static uint16_t status_handle, peer = BLE_HS_CONN_HANDLE_NONE;
 static bool subscribed;
@@ -32,10 +33,12 @@ static A4 a4;
 static bool a4_mode, legacy_status;
 static A4Input input;
 static unsigned stalled;
+static int64_t last_control;
 
 bool a4_set_name(const uint8_t *p, size_t n)
 {
-    char next[17]={0};
+    if (!a4_valid_name(p,n)) return false;
+    char next[A4_NAME_BYTES+1]={0};
     memcpy(next,p,n);
     nvs_handle_t h;
     if (nvs_open("bean",NVS_READWRITE,&h)!=ESP_OK) return false;
@@ -53,6 +56,7 @@ static int receive_a4(const uint8_t *buf,size_t n)
     if (result<0) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
     if (!result) return 0;
     a4_mode=true;
+    last_control=esp_timer_get_time();
     stalled=0;
     ble_npl_callout_reset(&timer,pdMS_TO_TICKS(1));
     return 0;
@@ -126,10 +130,11 @@ static int gap_event(struct ble_gap_event *e, void *arg);
 
 static void advertise(void)
 {
+    size_t name_len=a4_advertised_len((const uint8_t *)name,strlen(name));
     ble_uuid16_t uuid = BLE_UUID16_INIT(0xfff0);
     struct ble_hs_adv_fields fields = {
         .flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP,
-        .name = (uint8_t *)name, .name_len = strlen(name), .name_is_complete = 1,
+        .name = (uint8_t *)name, .name_len = name_len, .name_is_complete = name_len==strlen(name),
         .uuids16 = &uuid, .num_uuids16 = 1, .uuids16_is_complete = 1
     };
     struct ble_gap_adv_params params = {
@@ -175,10 +180,19 @@ static void reset_a4(void)
 
 static void tick_a4(void)
 {
+    int64_t now=esp_timer_get_time();
+    a4_wifi_idle(now,a4.wifi || a4.sync.phase>SYNC_ARMED);
+    unsigned sync_delay=a4_sync_tick(&a4,now);
     if (a4.sending) policy_chunk(&link_policy,esp_timer_get_time());
     if (a4.sending || a4.listing) a4_step(&a4);
-    else a4_poll(&a4);
+    else if (a4.sync.phase<=SYNC_ARMED) a4_poll(&a4);
+    if (a4.disconnect) {
+        if (ble_gap_terminate(peer,BLE_ERR_REM_USER_CONN_TERM))
+            ble_npl_callout_reset(&timer,pdMS_TO_TICKS(100));
+        return;
+    }
     if (a4.used) {
+        last_control=now;
         size_t n=a4.used-a4.sent;
         if (a4.wifi) {
             int done=a4_send_tcp(a4.bytes+a4.sent,n);
@@ -198,7 +212,9 @@ static void tick_a4(void)
         }
         if (a4.sent==a4.used) a4.sent=a4.used=0;
     }
-    unsigned ms=(a4.used || a4.listing || a4.sending) ? (stalled ? 10:3):500;
+    unsigned ms=(a4.used || a4.listing || a4.sending) ? (stalled ? 10:1):
+                a4_poll_ms(now,last_control,a4.state!=0);
+    if (!a4.used && !a4.listing && !a4.sending && sync_delay && a4.sync.phase>SYNC_ARMED) ms=sync_delay;
     ble_npl_callout_reset(&timer,pdMS_TO_TICKS(ms));
 }
 
@@ -229,11 +245,23 @@ static void tick(struct ble_npl_event *event)
             if (om) ble_gatts_notify_custom(peer, status_handle, om);
         }
     }
+    else if (a4_mode) reset_a4();
     ble_npl_callout_reset(&timer, pdMS_TO_TICKS(delay_ms));
+}
+
+static bool displaying;
+static void clear_display(void)
+{
+    if (displaying) {
+        displaying=false;
+        // U1 also expires the display independently on a broken SPI link.
+        (void)bridge_pair_display(false,0);
+    }
 }
 
 static void clear_session(void)
 {
+    clear_display();
     ble_npl_callout_stop(&timer);
     peer = BLE_HS_CONN_HANDLE_NONE;
     fast_adv = true;
@@ -281,8 +309,18 @@ static int gap_event(struct ble_gap_event *e, void *arg)
     case BLE_GAP_EVENT_PASSKEY_ACTION:
         if (e->passkey.params.action == BLE_SM_IOACT_DISP) {
             struct ble_sm_io io = { .action = BLE_SM_IOACT_DISP, .passkey = esp_random() % 1000000 };
-            ESP_LOGI(TAG, "Android pairing code: %06u", (unsigned)io.passkey);
-            return ble_sm_inject_io(e->passkey.conn_handle, &io);
+            displaying=true;
+            if (!bridge_pair_display(true,io.passkey)) {
+                clear_display();
+                ble_gap_terminate(e->passkey.conn_handle,BLE_ERR_REM_USER_CONN_TERM);
+                return BLE_HS_EUNKNOWN;
+            }
+            int rc=ble_sm_inject_io(e->passkey.conn_handle, &io);
+            if (rc) {
+                clear_display();
+                ble_gap_terminate(e->passkey.conn_handle,BLE_ERR_REM_USER_CONN_TERM);
+            }
+            return rc;
         }
         break;
     case BLE_GAP_EVENT_REPEAT_PAIRING:
@@ -294,6 +332,7 @@ static int gap_event(struct ble_gap_event *e, void *arg)
             return BLE_GAP_REPEAT_PAIRING_RETRY;
         }
     case BLE_GAP_EVENT_ENC_CHANGE:
+        clear_display();
         if (e->enc_change.status) ble_gap_terminate(peer, BLE_ERR_REM_USER_CONN_TERM);
         break;
     }
@@ -328,15 +367,20 @@ void app_main(void)
         .light_sleep_enable = true
     };
     ESP_ERROR_CHECK(esp_pm_configure(&pm));
+    if (rtc_clk_slow_src_get()==SOC_RTC_SLOW_CLK_SRC_XTAL32K)
+        ESP_LOGI(TAG,"Y2 32768 Hz selected");
+    else
+        ESP_LOGW(TAG,"Y2 unavailable, check RTC fallback and BLE sleep current");
     bridge_init();
     uint8_t mac[6];
     ESP_ERROR_CHECK(esp_read_mac(mac, ESP_MAC_BT));
     snprintf(name, sizeof name, "录音豆-%02X%02X", mac[4], mac[5]);
     nvs_handle_t h;
     if (nvs_open("bean",NVS_READONLY,&h)==ESP_OK) {
-        char saved[17];
+        char saved[A4_NAME_BYTES+1];
         size_t len=sizeof saved;
-        if (nvs_get_str(h,"name",saved,&len)==ESP_OK && len>1) strcpy(name,saved);
+        if (nvs_get_str(h,"name",saved,&len)==ESP_OK &&
+            len>1 && a4_valid_name((const uint8_t *)saved,len-1)) strcpy(name,saved);
         nvs_close(h);
     }
     ESP_ERROR_CHECK(nimble_port_init());

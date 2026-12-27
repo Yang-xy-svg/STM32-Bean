@@ -2,6 +2,10 @@
 
 // Nominal frequencies. PLL1P and PLL1R keep running when HCLK is divided.
 #define BEAN_SYSCLK_HZ 36864000u
+#define BEAN_SPI_MBR 2u
+#define BEAN_SPI_MBR_SAFE 3u
+#define BEAN_SPI_HZ (BEAN_SYSCLK_HZ >> (1u+BEAN_SPI_MBR))
+#define BEAN_SPI_SAFE_HZ (BEAN_SYSCLK_HZ >> (1u+BEAN_SPI_MBR_SAFE))
 #define BEAN_ADF_HZ    24576000u
 #define BEAN_CCK_DIV   8u
 #define BEAN_PDM_HZ    (BEAN_ADF_HZ / BEAN_CCK_DIV)

@@ -78,7 +78,7 @@ float measure(const int32_t *words, int16_t *out)
         energy += (float)x * (float)x;
         // Optional gain only in the speech branch.
         int32_t y = x * VAD_GAIN / 256;
-        out[i] = y > 32767 ? 32767 : (y < -32768 ? -32768 : y);
+        out[i] = (int16_t)(y > 32767 ? 32767 : (y < -32768 ? -32768 : y));
     }
     return level_from_energy(energy);
 }

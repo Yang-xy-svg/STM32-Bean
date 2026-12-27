@@ -12,7 +12,12 @@ bool valid_slot(const uint8_t *p, bool reply)
 
 uint32_t bean_crc(const uint8_t *data, size_t n)
 {
-    uint32_t crc = 0xffffffffu;
+    return bean_crc_update(0,data,n);
+}
+
+uint32_t bean_crc_update(uint32_t previous,const uint8_t *data,size_t n)
+{
+    uint32_t crc = ~previous;
     while (n--) {
         crc ^= *data++;
         for (unsigned b=0; b<8; ++b)

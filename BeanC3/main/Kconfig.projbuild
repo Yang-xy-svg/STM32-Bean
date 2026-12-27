@@ -1,4 +1,10 @@
 menu "A4 integration"
+    config BEAN_A4_PASTE_KEYS
+        bool "Use SW1 for A4 45 gestures while A4 polling is active"
+        default n
+        help
+            Use only with an App that requires paste gestures instead of
+            local record toggles. The 5 s power-off hold remains available.
     config BEAN_A4_WIFI
         bool "Allow A4 Wi-Fi transfer after confirming credentials and TCP format"
         default n

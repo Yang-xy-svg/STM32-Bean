@@ -19,6 +19,13 @@ enum {
     FILE_GAP_US = 2500000
 };
 
+// The recorder restores standalone key handling after 1500 ms without a poll.
+// Keep a full extra poll in reserve, and return to fast polls on any activity.
+static inline unsigned a4_poll_ms(int64_t now,int64_t active,bool recording)
+{
+    return recording || now-active<WAIT_IDLE_US ? 250:700;
+}
+
 static inline void policy_begin(LinkPolicy *p, int64_t now)
 {
     *p = (LinkPolicy){ .last_chunk_us = -FILE_GAP_US, .next_request_us = now + WAIT_IDLE_US };
