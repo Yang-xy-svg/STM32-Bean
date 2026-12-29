@@ -295,18 +295,21 @@ void recorder_service(uint32_t frame)
     }
 }
 
-/* Only for a verified NEW device, armed locally using SWD, on external power.
+/* Only for a verified NEW device, armed locally using SWD.
  * One sector per idle pass keeps audio/keys/watchdog live. Any foreign byte,
  * loss of input, cancellation or read failure aborts before the first write.
  * 1 scanning, 2 ready, 3 interlock, 4 nonblank, 5 disk error, 6 mkfs error. */
 static bool provision_ready(bool external)
 {
-    if (!external || !power_external_ready() || !power_can_transfer() ||
-        storage_request!=STORAGE_INIT_BLANK)
-        return false;
+    if (storage_request!=STORAGE_INIT_BLANK || !power_can_transfer()) return false;
+    // Require live VBUS to match the debounced source. Only battery-only
+    // provisioning needs the extra margin above the normal transfer limit.
+    if (external!=bean_power.docked) return false;
+    if (!external && bean_power.latest_mv<=3700u) return false;
 #ifndef BEAN_TEST_DISK
     // Recheck the physical interlock after the last blocking sector read.
-    if ((GPIOC->IDR & VBUS_N) || !(GPIOB->IDR & (1u<<12))) return false;
+    if ((!(GPIOC->IDR & VBUS_N))!=external) return false;
+    if (external && !(GPIOB->IDR & (1u<<12))) return false;
 #endif
     return true;
 }
@@ -314,8 +317,10 @@ static bool provision_ready(bool external)
 void recorder_provision_step(bool external)
 {
     static BYTE erased;
+    static bool started_external;
     if (!storage_scan && storage_request!=STORAGE_INIT_BLANK) return;
-    if (!provision_ready(external) || recording ||
+    if ((storage_scan && started_external!=external) ||
+        !provision_ready(external) || recording ||
         sd_mounted || sd_error!=FR_NO_FILESYSTEM) {
         storage_result=3;
         goto done;
@@ -324,6 +329,7 @@ void recorder_provision_step(bool external)
         LBA_t count=0;
         if (disk_initialize(0) || disk_ioctl(0,GET_SECTOR_COUNT,&count)!=RES_OK ||
             count<65536u) { storage_result=5; goto done; }
+        started_external=external;
         storage_sector=0;
         storage_sectors=count;
         storage_scan=storage_result=1;

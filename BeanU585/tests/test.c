@@ -110,18 +110,19 @@ static bool control(const char *cmd)
     return recorder_request(BEAN_CONTROL,(const uint8_t *)cmd,strlen(cmd),out)==1 && !out[0];
 }
 
-static void scan_blank(void)
+static void scan_blank(bool external)
 {
     storage_request=STORAGE_INIT_BLANK;
     unsigned calls=0;
     do {
-        recorder_provision_step(true);
+        recorder_provision_step(external);
         assert(++calls<=8388608u);
     } while (storage_scan);
 }
 
 extern void (*test_last_sector_hook)(void);
 static void cancel_last_read(void) { storage_request=0; }
+static void sag_last_read(void) { power_voltage(3700); }
 
 static void check_provisioning(void)
 {
@@ -130,15 +131,41 @@ static void check_provisioning(void)
     recorder_service(1);
     recorder_service(2000);
     assert(!test_write_calls);
-    scan_blank(); // a caller's "external" alone must not bypass the detector
+    scan_blank(true); // a caller's "external" alone must not bypass the detector
     assert(storage_result==3 && !test_write_calls);
+    scan_blank(false); // battery mode must also catch the last foreign byte
+    assert(storage_result==4 && !test_write_calls && !sd_mounted);
+    test_disk_blank(0,0);
+    power_voltage(3700);
+    scan_blank(false);
+    assert(storage_result==3 && !test_write_calls && !storage_scan);
+    power_voltage(3701);
+    storage_request=STORAGE_INIT_BLANK;
+    recorder_provision_step(false);
+    assert(storage_scan && storage_sector==1);
+    power_voltage(0);
+    recorder_provision_step(false);
+    assert(storage_result==3 && !test_write_calls && !storage_scan);
+    power_voltage(3800);
+    test_last_sector_hook=sag_last_read;
+    scan_blank(false);
+    test_last_sector_hook=NULL;
+    assert(storage_result==3 && !test_write_calls && storage_sector==storage_sectors);
+    power_voltage(3800);
+    storage_request=STORAGE_INIT_BLANK;
+    recorder_provision_step(false);
+    assert(storage_scan);
     for (unsigned i=0;i<30;i++) power_inputs(i,true,1);
-    scan_blank();  // only the last byte of the last sector is nonblank
+    recorder_provision_step(true);
+    assert(storage_result==3 && !storage_scan && !test_write_calls);
+    puts("PASS: battery provisioning threshold, ADC fault, last-read sag, nonblank media and source change");
+    test_disk_blank(0,1);
+    scan_blank(true);  // only the last byte of the last sector is nonblank
     assert(!test_write_calls && storage_result==4 && !sd_mounted);
     test_disk_blank(255,0);
     assert(!recorder_mount() && sd_error==FR_NO_FILESYSTEM);
     test_last_sector_hook=cancel_last_read;
-    scan_blank();
+    scan_blank(true);
     test_last_sector_hook=NULL;
     assert(storage_result==3 && !test_write_calls && storage_sector==storage_sectors);
     storage_request=STORAGE_INIT_BLANK;
@@ -155,16 +182,18 @@ static void check_provisioning(void)
     recorder_provision_step(true);
     assert(!storage_scan && storage_result==5 && !test_write_calls);
     test_disk_restore();
-    scan_blank();
+    scan_blank(true);
     assert(storage_result==2 && sd_mounted && test_write_calls);
     unsigned writes=test_write_calls;
-    scan_blank();
+    scan_blank(true);
     assert(sd_mounted && storage_result==3 && test_write_calls==writes);
     puts("PASS: blank eMMC, last-sector data veto, supply loss, I/O fault, mounted volume protected");
     extern void test_disk_large(void);
     test_disk_large();
     assert(!recorder_mount() && sd_error==FR_NO_FILESYSTEM);
-    scan_blank();
+    for (unsigned i=30;i<36;i++) power_inputs(i,false,3);
+    power_voltage(3701);
+    scan_blank(false);
     assert(sd_mounted && storage_result==2 && storage_sector==8388608u);
     FATFS *fs;
     DWORD free_clusters;
@@ -176,8 +205,8 @@ static void check_provisioning(void)
     assert(recorder_mount());
     uint8_t list[]={5,1},out[VALUE_MAX];
     assert(recorder_request(BEAN_A4,list,2,out)>=33 && !out[0] && get32(out+1)==316u);
-    for (unsigned i=30;i<36;i++) power_inputs(i,false,3);
-    puts("PASS: virtual 4 GiB full scan, dual FAT32, 32 KiB clusters, first record and remount");
+    power_voltage(3800);
+    puts("PASS: battery-only virtual 4 GiB full scan, dual FAT32, 32 KiB clusters, first record and remount");
 }
 
 static void put_file(const char *path, const uint8_t *data, unsigned len)

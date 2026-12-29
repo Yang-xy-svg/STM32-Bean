@@ -286,7 +286,7 @@ int main(void)
                 spi_link_poll();
                 led_write(recording && !recording_paused);
             } else if (storage_scan || storage_request==STORAGE_INIT_BLANK) {
-                recorder_provision_step(bean_power.docked && !(GPIOC->IDR&VBUS_N));
+                recorder_provision_step(!(GPIOC->IDR&VBUS_N));
             }
             continue;
         }
@@ -345,6 +345,6 @@ int main(void)
         // A busy SPI/IRQ loop alone must never keep the watchdog alive.
         IWDG->KR=0xaaaa;
         if (storage_request==STORAGE_INIT_BLANK && !storage_scan)
-            recorder_provision_step(bean_power.docked && !(GPIOC->IDR&VBUS_N));
+            recorder_provision_step(!(GPIOC->IDR&VBUS_N));
     }
 }

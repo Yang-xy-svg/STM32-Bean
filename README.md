@@ -1,6 +1,16 @@
 # STM32-Bean · 录音豆 R5.3
 
-当前正式版为 **Bean-A4-0.5**，对应 Git 标签 [v0.5](https://github.com/Yang-xy-svg/STM32-Bean/tree/v0.5)。[r53-before-tests](https://github.com/Yang-xy-svg/STM32-Bean/tree/r53-before-tests) 保留了本轮测试前的原版代码。两版的 STM32 和 ESP32-C3 固件请分别配套使用。
+## STM32 主控正式版 · stm32-v0.5.1
+
+适用于录音豆 R5.3，使用 STM32U585RIT6 和板载 eMMC。仅用电池时，电压高于 3.7 V 即可通过 SWD 手动发起首次初始化。固件会先检查全盘，确认空白才创建 FAT32。
+
+- **实板已验证**　Keil 编译无错误、无警告，DAP-Link 烧录和校验通过。音频采样约 50 帧/秒，eMMC 的 7,659,520 个扇区检查完成，FAT32 挂载成功。
+- **已知问题**　调试时出现过 SWD 断连、写入中断和复位，原因尚未确认。重新固定夹具并降至 200 kHz 后烧录成功。首次全盘检查约需 41 分钟，期间需保持供电。
+- **待验证**　正式板录音文件的保存与回放、ESP32-C3 与手机 App 的连接和文件传输。
+
+[主控源码与操作说明](BeanU585/README.md) · [主控正式版快照](https://github.com/Yang-xy-svg/STM32-Bean/tree/stm32-v0.5.1/BeanU585)
+
+本次只更新 STM32 主控，ESP32-C3 与共享协议沿用 [v0.5](https://github.com/Yang-xy-svg/STM32-Bean/tree/v0.5)。[测试前版本](https://github.com/Yang-xy-svg/STM32-Bean/tree/r53-before-tests) 仍可查阅。
 
 | 目录 | 用途 |
 |---|---|
