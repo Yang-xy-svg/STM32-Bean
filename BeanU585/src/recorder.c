@@ -1,4 +1,5 @@
 #include "recorder.h"
+#include "detector.h"
 #include "power.h"
 #include "ff.h"
 #include "diskio.h"
@@ -23,7 +24,11 @@ static PairDisplay display;
 
 bool recorder_pair_light(uint32_t frame,bool normal)
 {
-    return pair_led(&display,frame,normal);
+    // One green pulse through startup and the first 600 ms of sampling.
+    // Latch completion so a wrap of the DMA frame counter cannot relight it.
+    static bool boot_done;
+    if (frame>=30 || display.active) boot_done=true;
+    return pair_led(&display,frame,normal || !boot_done);
 }
 
 void recorder_pair_clear(void)
@@ -35,6 +40,14 @@ static BeanClock rtc;
 static unsigned clip_id, sound_db, samples, bytes;
 static char filename[48], temp_path[64], read_name[48];
 static bool gate_active, auto_recording;
+static bool voice_pending;
+volatile unsigned voice_discarded;
+enum { VOICE_WINDOW=IMA_RATE*TIMEOUT_MS/1000u, SYNC_BYTES=128u*IMA_BLOCK };
+// A provisional .tmp must never be recovered as a published RIFF file.
+#define PENDING_TAG "BVA1"
+// Keep an automatic file open through press and release debounce. Its
+// five-second deadline can fall anywhere inside that gesture.
+static bool key_holds_auto;
 bool recording_paused;
 static unsigned remote_ticks, confirm_ticks;
 static bool key_request, saved, paste_mode;
@@ -84,6 +97,7 @@ static void end_listing(void)
 }
 
 static bool finish(void);
+static bool accept_audio(void);
 static bool own_name(const char *name);
 enum { SEGMENT_SAMPLES=3600u*IMA_RATE };
 volatile uint32_t storage_request, storage_sector, storage_sectors;
@@ -100,7 +114,7 @@ static bool retry_needed;
 bool recorder_key(bool pressed)
 {
     static unsigned down, up;
-    static bool armed, held_paste, expired;
+    static bool armed, held_paste, held_auto, expired;
     if (remote_ticks && !--remote_ticks) {
         if (down && held_paste) expired=true;
         paste_mode=false;
@@ -113,17 +127,26 @@ bool recorder_key(bool pressed)
     if (pressed) {
         up=0;
         if (armed && down<250) {
-            if (!down) { held_paste=paste_mode; expired=false; }
+            if (!down) {
+                held_paste=paste_mode;
+                held_auto=recording && auto_recording;
+                key_holds_auto=!held_paste;
+                expired=false;
+            }
             ++down;
             if (down==40 && held_paste && paste_mode && !expired) local_event(0x45,1);
         }
         return false;
     }
-    if (down<3) down=0;
+    if (down<3) {
+        down=0;
+        key_holds_auto=false;
+    }
     if (up>=3 || ++up<3) return false;
     armed=true;
     unsigned held=down;
     down=0;
+    key_holds_auto=false;
     if (held>=250) return recorder_shutdown();
     // A lost link must never convert a paste gesture into a recording.
     if (!held || expired || held_paste!=paste_mode) return false;
@@ -131,6 +154,13 @@ bool recorder_key(bool pressed)
         if (held>=40) { local_event(0x45,2); double_wait=0; }
         else if (held>=3 && double_wait) { local_event(0x45,3); double_wait=0; }
         else if (held>=3) double_wait=20;
+        return false;
+    }
+    if (held<100 && (held_auto || (recording && auto_recording))) {
+        // Short press takes ownership in place, even if the click itself
+        // triggered the gate. Do not toggle if the App stopped it meanwhile.
+        if (recording && auto_recording && power_can_write() && accept_audio())
+            auto_recording=false;
         return false;
     }
     if (held>=100 && remote_ticks && !recording) {
@@ -188,8 +218,17 @@ static FRESULT recover_one(const char *name, FSIZE_t length)
     bool ok=false;
     ima_header(expect,0,0);
     r=f_read(&file,h,sizeof h,&got);
-    if (r!=FR_OK || got!=sizeof h || memcmp(h,expect,4) ||
-        memcmp(h+8,expect+8,40) || memcmp(h+52,"data",4)) goto close_file;
+    if (r!=FR_OK || got!=sizeof h) goto close_file;
+    // A reset between close and unlink can leave a rejected candidate.
+    // Only remove our exact provisional header under an owned, unpaired
+    // temporary name. Never interpret arbitrary damaged RIFF as a rejection.
+    if (!memcmp(h,PENDING_TAG,4) && !memcmp(h+4,expect+4,sizeof h-4) &&
+        (length-IMA_HEADER)%IMA_BLOCK==0) {
+        r=f_close(&file);
+        return r==FR_OK ? f_unlink(src):r;
+    }
+    if (memcmp(h,expect,4) || memcmp(h+8,expect+8,40) ||
+        memcmp(h+52,"data",4)) goto close_file;
     for (unsigned i=0;i<2;i++) {
         r=f_lseek(&file,IMA_HEADER+(i ? valid-IMA_BLOCK:0));
         if (r!=FR_OK) goto close_file;
@@ -388,12 +427,24 @@ static bool checkpoint(void)
         && check(f_lseek(&file,IMA_HEADER+bytes)) && check(f_sync(&file));
 }
 
+// Delay the first periodic sync (~4.04 s) for unconfirmed audio. If the
+// decision comes later, catch up immediately, without resetting the encoder.
+static bool accept_audio(void)
+{
+    if (!voice_pending) return true;
+    voice_pending=false;
+    return bytes<SYNC_BYTES || checkpoint();
+}
+
 static bool begin_segment(bool automatic,bool continued)
 {
     if (!power_can_write()) return false;
     if (recording) {
         // REC_ON takes over the current file without dropping audio.
-        if (!automatic) auto_recording=recording_paused=false;
+        if (!automatic) {
+            if (!accept_audio()) return false;
+            auto_recording=recording_paused=false;
+        }
         return true;
     }
     if (!sd_mounted) return false;
@@ -423,6 +474,8 @@ static bool begin_segment(bool automatic,bool continued)
     recorded_samples=samples=bytes=0;
     uint8_t header[IMA_HEADER];
     ima_header(header,0,0);
+    voice_pending=automatic && !continued;
+    if (voice_pending) memcpy(header,PENDING_TAG,4);
     if (!write_all(header,sizeof header)) return false;
     auto_recording=automatic;
     confirm_ticks=0;
@@ -442,8 +495,17 @@ static bool flush_block(void)
     if (!write_all(ima.block,IMA_BLOCK)) return false;
     ima.used=0;
     bytes+=IMA_BLOCK;
-    if (bytes%(128u*IMA_BLOCK)==0) return checkpoint();
+    if (!voice_pending && bytes%SYNC_BYTES==0) return checkpoint();
     return true;
+}
+
+static bool discard_audio(void)
+{
+    // Only the private file of the current capture. No save or list event.
+    recording=0;
+    recording_paused=saved=voice_pending=false;
+    if (!check(f_close(&file))) return false;
+    return check(f_unlink(temp_path));
 }
 
 static bool finish(void)
@@ -451,11 +513,7 @@ static bool finish(void)
     if (!recording) return true;
     bool synced=recording_paused;
     recording_paused=false;
-    if (!samples) {
-        if (!check(f_close(&file)) || !check(f_unlink(temp_path))) return false;
-        recording=0;
-        return true;
-    }
+    if (!samples) return discard_audio();
     // A successful pause already synced the exact final image.
     if ((!synced && !checkpoint()) || !check(f_close(&file))) return false;
     if (ima.used) bytes+=IMA_BLOCK;
@@ -467,7 +525,7 @@ static bool finish(void)
     return true;
 }
 
-void recorder_frame(const int32_t *words, float level, bool active)
+void recorder_frame(const int32_t *words, float level, bool active, bool speech)
 {
     // Do not restart automatically after a manual stop or media error.
     bool rising=active && !gate_active;
@@ -486,6 +544,8 @@ void recorder_frame(const int32_t *words, float level, bool active)
         } else if (begin(false)) local_event(0x1b,0);
     } else if (rising && !recording && begin(true)) local_event(0x1b,0);
     if (!recording || recording_paused) return;
+    // Count from the threshold-crossing frame. A hit on frame 250 counts.
+    if (voice_pending && speech && samples<VOICE_WINDOW && !accept_audio()) return;
     // Rotate immediately before the first frame of the new segment. A stop
     // exactly at the boundary must not create an empty successor.
     if (samples>=SEGMENT_SAMPLES) {
@@ -493,14 +553,19 @@ void recorder_frame(const int32_t *words, float level, bool active)
         if (!finish() || !begin_segment(automatic,true)) return;
         ++recording_segments;
     }
-    for (unsigned i=0;i<960;i+=3) {
+    for (unsigned i=0;i<SAMPLES;i+=3) {
         ima_push(&ima,decimate3(&decimator,words+i));
         ++samples;
         if (ima.used==IMA_SAMPLES && !flush_block()) return;
     }
     recorded_samples=samples;
-    // Include the last 20 ms so a 250-frame timeout saves exactly 5 s.
-    if (auto_recording && !active && finish() && saved) local_event(0x1d,0);
+    // A valid short press straddling the deadline can still take over.
+    if (!auto_recording || key_holds_auto) return;
+    if (voice_pending && samples>=VOICE_WINDOW) {
+        if (discard_audio()) ++voice_discarded;
+    } else if (!active && finish() && saved) {
+        local_event(0x1d,0);
+    }
 }
 
 bool recorder_shutdown(void)
@@ -795,17 +860,14 @@ static size_t a4_request(const uint8_t *p, size_t n, uint8_t *out)
         if (!recording) return 1;
         // Do not acknowledge a pause before its last real sample is synced.
         if (!recording_paused && samples && !checkpoint()) return 1;
-        auto_recording=false;
+        voice_pending=auto_recording=false;
         recording_paused=true;
         break;
     case 0x1d:
         if (!recording || !finish()) return 1;
         break;
     case 0x1e:
-        if (!power_can_write() || !recording ||
-            !check(f_close(&file)) || !check(f_unlink(temp_path))) return 1;
-        recording=0;
-        recording_paused=false;
+        if (!power_can_write() || !recording || !discard_audio()) return 1;
         break;
     case 0x1f:
         if (!power_can_write() || !recording || !recording_paused) return 1;

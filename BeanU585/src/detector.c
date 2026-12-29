@@ -158,6 +158,15 @@ bool detector_init(void)
     return vad != NULL;
 }
 
+void detector_rearm(void)
+{
+    // End the old voice window on manual save. The stop frame itself
+    // cannot trigger a new clip. A new crossing resets the filter and VAD.
+    gate=(Gate){.inhibited=true};
+    status=gate;
+    vad_raw=vad_result=-1;
+}
+
 bool process_frame(const int32_t *words)
 {
     float db;

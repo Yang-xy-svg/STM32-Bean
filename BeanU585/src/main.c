@@ -8,15 +8,17 @@
 #include <string.h>
 
 #define DMA_CH GPDMA1_Channel0
-volatile uint32_t power_led_enabled; // off by default
+volatile uint32_t power_led_enabled; // Optional steady green in Watch, off by default.
 volatile unsigned battery_mv, battery_adc_errors, vdda_mv, vbus_present, charge_stat;
 static volatile unsigned produced;
 volatile uint32_t led_enabled = 1; // Set to 0 in Watch for current measurements.
 
 static void led_write(bool active)
 {
+    uint32_t now=produced;
+    bool green=recorder_pair_light(now,power_led_enabled!=0);
     GPIOA->BSRR = ((active && led_enabled) ? LED_REC : LED_REC<<16) |
-        (recorder_pair_light(produced,power_led_enabled!=0) ? LED_PWR : LED_PWR<<16);
+                  (green ? LED_PWR : LED_PWR<<16);
 }
 
 static void board_sample(uint32_t now)
@@ -87,13 +89,26 @@ void Reset_Handler(void)
  * during reset can still cause a cold boot on a battery-only board. */
 __attribute__((section(".bss.retained"))) static volatile RestartLog restart_log;
 
-static void power_off(void)
+static void power_off(bool manual)
 {
     spi_link_release();
     GPIOC->BSRR=BAT_EN<<16;
+    __disable_irq();
+    GPIOA->BSRR=(LED_REC|LED_PWR)<<16;
+    // Storage has closed. SysTick is now free, even if eMMC never mounted.
+    // Never delay a protective shutdown for the acknowledgement.
+    if (manual && power_can_write() && !bean_power.low) {
+        SysTick->LOAD=BEAN_SYSCLK_HZ/1000u*120u-1u;
+        SysTick->VAL=0;
+        SysTick->CTRL=SysTick_CTRL_CLKSOURCE_Msk|SysTick_CTRL_ENABLE_Msk;
+        for (unsigned phase=0;phase<4;phase++) {
+            GPIOA->BSRR=(phase&1u) ? LED_PWR : LED_PWR<<16;
+            while (!(SysTick->CTRL & SysTick_CTRL_COUNTFLAG_Msk)) {}
+        }
+        SysTick->CTRL=0;
+    }
     GPIOA->BSRR=(LED_PWR|LED_REC|PWR_HOLD)<<16;
     __DSB();
-    __disable_irq();
     for (;;) __WFI();
 }
 
@@ -121,7 +136,7 @@ static void watchdog_start(void)
 static void stop(uint32_t code)
 {
     fault=restart_log.cause=code;
-    led_write(false);
+    GPIOA->BSRR=(LED_REC|LED_PWR)<<16;
     __disable_irq();
     for (;;) __WFI();
 }
@@ -317,7 +332,7 @@ int main(void)
                     if (recording && !recorder_shutdown()) restart_log.cause=7;
                     // VBUS may be present with an inhibited or failed charger.
                     // Only wait for cell recovery on a healthy charge path.
-                    if (power_release_requested() && (GPIOA->IDR & KEY_N)) power_off();
+                    if (power_release_requested() && (GPIOA->IDR & KEY_N)) power_off(false);
                 } else {
                     if (!mount_attempted && power_can_write()) {
                         mount_attempted=true;
@@ -328,14 +343,15 @@ int main(void)
                         radio=true;
                     }
                 }
-                if (recorder_key(!(GPIOA->IDR & KEY_N))) power_off();
+                if (recorder_key(!(GPIOA->IDR & KEY_N))) power_off(true);
                 recorder_service(now);
                 bean_health.audio_lost=dropped_frames;
                 bean_health.spi_errors=spi_errors;
             }
             if (normalize_adf_frame(queued[tail])) ++pcm_clip_frames;
+            if (record_toggle && recording) detector_rearm();
             bool active=process_frame(queued[tail]);
-            recorder_frame(queued[tail],level_db,active);
+            recorder_frame(queued[tail],level_db,active,vad_result==1);
         }
         __DMB();
         tail=(tail+1u)%QUEUE;

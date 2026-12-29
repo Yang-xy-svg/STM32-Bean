@@ -1,16 +1,19 @@
 # STM32-Bean · 录音豆 R5.3
 
-## STM32 主控正式版 · stm32-v0.5.1
+## STM32 主控正式版 · stm32-v0.5.2
 
-适用于录音豆 R5.3，使用 STM32U585RIT6 和板载 eMMC。仅用电池时，电压高于 3.7 V 即可通过 SWD 手动发起首次初始化。固件会先检查全盘，确认空白才创建 FAT32。
+录音豆 R5.3 使用 STM32U585RIT6 和板载 eMMC。这一版减少了敲击声等短暂噪声产生的无效录音，也能在声控录音时切换到手动模式，保留已经录下的内容。
 
-- **实板已验证**　Keil 编译无错误、无警告，DAP-Link 烧录和校验通过。音频采样约 50 帧/秒，eMMC 的 7,659,520 个扇区检查完成，FAT32 挂载成功。
-- **已知问题**　调试时出现过 SWD 断连、写入中断和复位，原因尚未确认。重新固定夹具并降至 200 kHz 后烧录成功。首次全盘检查约需 41 分钟，期间需保持供电。
-- **待验证**　正式板录音文件的保存与回放、ESP32-C3 与手机 App 的连接和文件传输。
+- **声控筛选**　超过默认 75 dB 就开始临时录音。前 5 秒内确认过人声，便保留从触发时开始的整段音频。没有确认人声则删除本次临时文件。手动录音不受此限制。
+- **按键与指示灯**　声控录音时短按接管原文件，再按保存并恢复声控。绿灯开机亮一次、正常关机闪两次，红灯表示正在录音。
+- **验证结果**　Keil 编译通过，0 错误、0 警告。电脑端通过了 34 组主控测试和双芯片协议回归测试。
+- **已知限制**　音乐可能被误判为人声，短促或较轻的语音可能漏检。新版尚未烧录到正式板，录音回放、按键与灯光、手机联调仍需实测。
 
-[主控源码与操作说明](BeanU585/README.md) · [主控正式版快照](https://github.com/Yang-xy-svg/STM32-Bean/tree/stm32-v0.5.1/BeanU585)
+[主控源码与操作说明](BeanU585/README.md) · [本版快照](https://github.com/Yang-xy-svg/STM32-Bean/tree/stm32-v0.5.2/BeanU585) · [上一版实板记录](https://github.com/Yang-xy-svg/STM32-Bean/tree/stm32-v0.5.1/BeanU585)
 
-本次只更新 STM32 主控，ESP32-C3 与共享协议沿用 [v0.5](https://github.com/Yang-xy-svg/STM32-Bean/tree/v0.5)。[测试前版本](https://github.com/Yang-xy-svg/STM32-Bean/tree/r53-before-tests) 仍可查阅。
+从上一版升级只需通过 DAP-Link 的 SWD 更新 STM32。无需重烧 ESP32-C3、更新 App 或重新格式化已挂载的 eMMC。
+
+ESP32-C3 固件和共享协议沿用 [v0.5](https://github.com/Yang-xy-svg/STM32-Bean/tree/v0.5)。[测试前版本](https://github.com/Yang-xy-svg/STM32-Bean/tree/r53-before-tests) 仍可查阅。
 
 | 目录 | 用途 |
 |---|---|

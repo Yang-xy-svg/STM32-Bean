@@ -64,35 +64,35 @@ static void check_status(const char *match)
 static void check_auto_controls(void)
 {
     assert(command("VAD_DB:75"));
-    recorder_frame(samples,80,true);
+    recorder_frame(samples,80,true,false);
     assert(recording && recorded_samples==320);
     check_status("\"record\":\"ON\"");
     assert(command("REC_OFF"));
-    recorder_frame(samples,80,true);
+    recorder_frame(samples,80,true,false);
     assert(!recording);
-    recorder_frame(samples,40,false);
-    recorder_frame(samples,80,true);
+    recorder_frame(samples,40,false,false);
+    recorder_frame(samples,80,true,false);
     assert(recording);
     record_toggle=1;
-    recorder_frame(samples,80,true);
-    recorder_frame(samples,80,true);
+    recorder_frame(samples,80,true,false);
+    recorder_frame(samples,80,true,false);
     assert(!recording);
-    recorder_frame(samples,40,false);
-    recorder_frame(samples,80,true);
+    recorder_frame(samples,40,false,false);
+    recorder_frame(samples,80,true,false);
     assert(recording && command("REC_ON"));
-    recorder_frame(samples,40,false);
+    recorder_frame(samples,40,false,false);
     assert(recording && recorded_samples==640);
     assert(command("REC_OFF"));
     record_toggle=1; // manual start takes priority on the trigger frame
-    recorder_frame(samples,80,true);
-    recorder_frame(samples,40,false);
+    recorder_frame(samples,80,true,false);
+    recorder_frame(samples,40,false,false);
     assert(recording && command("REC_OFF"));
-    recorder_frame(samples,80,true);
+    recorder_frame(samples,80,true,false);
     assert(recording);
     recorder_overrun(1);
-    recorder_frame(samples,80,true);
+    recorder_frame(samples,80,true,false);
     assert(!recording && sd_error==100);
-    recorder_frame(samples,40,false);
+    recorder_frame(samples,40,false,false);
     check_status("\"record\":\"OFF\"");
 }
 
@@ -162,9 +162,9 @@ int main(int argc, char **argv)
     extern void check_a4(void);
     assert(!recorder_mount() && !command("REC_ON"));
     check_status("\"sdcard\":\"NONE\"");
-    recorder_frame(samples,105,true);
+    recorder_frame(samples,105,true,false);
     assert(!recording && sd_error);
-    recorder_frame(samples,42,false);
+    recorder_frame(samples,42,false,false);
     for (int exfat=0; exfat<=1; ++exfat) {
         test_disk_format(exfat);
         assert(recorder_mount());
@@ -178,7 +178,7 @@ int main(int argc, char **argv)
         for (int j=0;j<300;j++) {
             for (int i=0;i<960;i++)
                 samples[i]=(int)(8000*sin(6.28318530718*440*(j*960+i)/48000))*65536;
-            recorder_frame(samples,65,true);
+            recorder_frame(samples,65,true,false);
         }
         check_status("\"record_sec\":6");
         assert(command("REC_ON") && command("REC_OFF"));
@@ -222,10 +222,10 @@ int main(int argc, char **argv)
             serve_sync();
         }
         record_toggle=1;
-        recorder_frame(samples,42,false);
+        recorder_frame(samples,42,false,false);
         assert(recording);
         record_toggle=1;
-        recorder_frame(samples,42,false);
+        recorder_frame(samples,42,false,false);
         assert(!recording);
         req[0]=1; put32(req+3,0);
         assert(recorder_request(BEAN_FILE,req,len,out)>15 && get32(out+7)==316);
@@ -234,7 +234,7 @@ int main(int argc, char **argv)
         check_auto_controls();
         assert(command("REC_ON"));
         test_disk_remove();
-        for (int i=0;i<12;i++) recorder_frame(samples,42,false);
+        for (int i=0;i<12;i++) recorder_frame(samples,42,false,false);
         assert(!sd_mounted && sd_error && !recording);
     }
     if (argc==1) puts("PASS: BLE policy, SPI slot CRC, FAT32/exFAT, ADPCM, 6s, remount, auto/manual controls, overrun, multi-file, readback, media loss");

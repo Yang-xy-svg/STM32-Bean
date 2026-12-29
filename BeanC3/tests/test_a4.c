@@ -116,8 +116,8 @@ static void check_preemption(const char *path)
     a4_step(&a);
     assert(a.used==480 && a.offset==480);
     a.used=0;
-    recorder_frame(audio,35,false);
-    recorder_frame(audio,85,true);
+    recorder_frame(audio,35,false,false);
+    recorder_frame(audio,85,true,false);
     assert(recording);
     a4_step(&a);
     assert(a.disconnect && !a.used && !a.sending && !a.prepared);
@@ -125,7 +125,7 @@ static void check_preemption(const char *path)
     assert(!a.used && !cmd(0x1a,NULL,0)); // no command bytes inside the WAV
     memset(&a,0,sizeof a); // reconnect
     control(0x1e);
-    recorder_frame(audio,35,false);
+    recorder_frame(audio,35,false,false);
     assert(cmd(7,path,27)); ack(0x2d);
     assert(cmd(8,NULL,0)); a4_step(&a);
     a.used=0;
@@ -136,12 +136,12 @@ static void check_preemption(const char *path)
     for (unsigned i=0;i<3;i++) power_voltage(3800);
     assert(cmd(0x43,path,27)); a4_step(&a);
     assert(a.used==480); a.used=0;
-    recorder_frame(audio,85,true);
+    recorder_frame(audio,85,true,false);
     a4_step(&a);
     assert(a.ending && a.used==17 && !memcmp(a.bytes,"sendfile failure!",17));
     a.used=0; a4_step(&a);
     assert(!a.wifi && !a.sending);
-    control(0x1e); recorder_frame(audio,35,false);
+    control(0x1e); recorder_frame(audio,35,false,false);
     // Remote record takes priority even with bytes awaiting delivery.
     assert(cmd(7,path,27)); ack(0x2d);
     assert(cmd(8,NULL,0)); a4_step(&a);
@@ -178,8 +178,8 @@ static void check_key_queue(void)
     memset(&a,0,sizeof a);
     a4_poll(&a);
     assert(!a.used);
-    key_press(4); recorder_frame(audio,40,false);
-    key_press(4); recorder_frame(audio,40,false);
+    key_press(4); recorder_frame(audio,40,false,false);
+    key_press(4); recorder_frame(audio,40,false,false);
     assert(!recording);
     a4_poll(&a); ack(0x1b);
     a4_poll(&a); ack(0x1d);
@@ -203,7 +203,7 @@ static void check_key_queue(void)
     for (unsigned i=0;i<80;i++) recorder_key(false);
     key_press(4);
     assert(record_toggle);
-    recorder_frame(audio,40,false);
+    recorder_frame(audio,40,false,false);
     control(0x1e);
 }
 
@@ -212,7 +212,7 @@ static void check_pause_sync_failure(void)
     extern void test_disk_fail_next_sync(void);
     // Reject 1C even when the data writes succeeded and only CTRL_SYNC failed.
     control(0x1b);
-    recorder_frame(audio,55,false);
+    recorder_frame(audio,55,false,false);
     test_disk_fail_next_sync();
     assert(!cmd(0x1c,NULL,0) && !a.used && !recording_paused);
     assert(sd_error==FR_DISK_ERR && !recording && !sd_mounted);
@@ -328,11 +328,11 @@ static void check_sync(void)
     assert(!a.used && !ap_on && a.sync.phase==SYNC_ARMED);
     control(0x1b);
     for (unsigned i=1;i<=5;i++) power_inputs(i,true,1);
-    recorder_frame(audio,55,false);
+    recorder_frame(audio,55,false,false);
     tick_sync(); assert(!a.used && !ap_on);
     control(0x1d);
     control(0x1b);
-    for (int i=0;i<5;i++) recorder_frame(audio,55,false);
+    for (int i=0;i<5;i++) recorder_frame(audio,55,false,false);
     control(0x1d);
     tick_sync(); expect_sync(2);
     assert(ap_on && a.sync.phase==SYNC_CONNECT);
@@ -350,14 +350,14 @@ static void check_sync(void)
     tick_sync(); expect_sync(5);
     control(0x1e);
     begin_sync(2); expect_sync(2);
-    recorder_frame(audio,35,false);
-    recorder_frame(audio,105,true);
+    recorder_frame(audio,35,false,false);
+    recorder_frame(audio,105,true,false);
     assert(recording);
     now+=300000;
     tick_sync(); expect_sync(5);
     assert(!ap_on && recording);
     control(0x1e);
-    recorder_frame(audio,35,false);
+    recorder_frame(audio,35,false,false);
     begin_sync(2); expect_sync(2);
     connected=true;
     until_phase(SYNC_ACK);
@@ -481,13 +481,13 @@ void check_a4(void)
     assert(a.bytes[3]==8 && a.bytes[17]==0x2f);
     control(0x1a); assert(a.bytes[5]==0);
     control(0x1b);
-    for (int i=0;i<26;i++) recorder_frame(audio,55,false);
+    for (int i=0;i<26;i++) recorder_frame(audio,55,false,false);
     control(0x1c);
-    for (int i=0;i<50;i++) recorder_frame(audio,85,true);
+    for (int i=0;i<50;i++) recorder_frame(audio,85,true,false);
     assert(recording_paused && recorded_samples==26*320);
     control(0x1a); assert(a.bytes[5]==2);
     control(0x1f);
-    for (int i=0;i<24;i++) recorder_frame(audio,65,false);
+    for (int i=0;i<24;i++) recorder_frame(audio,65,false,false);
     assert(recorded_samples==16000 && !recording_paused);
     control(0x1d);
     assert(!recording);
@@ -540,7 +540,7 @@ void check_a4(void)
     assert(a.used==16 && !memcmp(a.bytes,"sendfile finish!",16));
     a.used=0; a4_step(&a);
     control(0x1b);
-    recorder_frame(audio,55,false);
+    recorder_frame(audio,55,false,false);
     assert(!cmd(0x12,path,27));
     assert(cmd(7,path,27)); ack(7); assert(a.bytes[5]==2);
     control(0x1c); control(0x1e);
@@ -559,14 +559,14 @@ void check_a4(void)
     a4_poll(&a); ack(0x30);
     assert(!recording && cmd(0x30,"\x01",1)); ack(0x1b);
     assert(recording && !cmd(0x30,"\x01",1));
-    recorder_frame(audio,55,false);
+    recorder_frame(audio,55,false,false);
     for (int i=0;i<3;i++) recorder_key(false);
     for (int i=0;i<100;i++) {
         if (i==50) a4_poll(&a);
         recorder_key(true);
     }
     for (int i=0;i<3;i++) assert(!recorder_key(false));
-    recorder_frame(audio,55,false);
+    recorder_frame(audio,55,false,false);
     assert(!recording); a4_poll(&a);
     assert(a.used>42 && a.bytes[9]==5 && a.bytes[a.used-1]==0x2f);
     memcpy(path,a.bytes+10,27); ack(0x1d);
@@ -575,7 +575,7 @@ void check_a4(void)
     for (int i=0;i<3;i++) recorder_key(true);
     for (int i=0;i<3;i++) assert(!recorder_key(false));
     assert(record_toggle);
-    recorder_frame(audio,55,false);
+    recorder_frame(audio,55,false,false);
     assert(recording); control(0x1e);
     control(0x1b);
     for (int i=0;i<260;i++) assert(!recorder_key(true));

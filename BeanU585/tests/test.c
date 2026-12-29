@@ -19,6 +19,24 @@
 static int32_t audio[SAMPLES];
 extern void test_disk_format(int exfat);
 
+static void check_green_light(void)
+{
+    uint8_t code[4],out[VALUE_MAX];
+    assert(recorder_pair_light(0,false));
+    assert(recorder_pair_light(29,false));
+    assert(!recorder_pair_light(30,false));
+    assert(!recorder_pair_light(UINT32_MAX,false));
+    assert(!recorder_pair_light(0,false)); // counter wrap is not a new boot
+    put32(code,123456);
+    assert(recorder_request(BEAN_PAIR,code,sizeof code,out)==1 && !out[0]);
+    assert(!recorder_pair_light(100,true)); // pairing overrides steady green
+    assert(recorder_pair_light(125,false));
+    assert(!recorder_pair_light(132,true));
+    recorder_pair_clear();
+    assert(!recorder_pair_light(133,false) && recorder_pair_light(134,true));
+    puts("PASS: one startup pulse, wraparound, green passkey priority and idle off");
+}
+
 static void check_idle_path(void)
 {
     int16_t reference[SAMPLES];
@@ -71,28 +89,32 @@ static bool tick(Gate *g, float db, bool speech)
     return g->active;
 }
 
+static void only_wav(char *path,unsigned count);
+
 static void check_auto_timeouts(void)
 {
     Gate g={0};
     float high=THRESHOLD_DB+1, low=THRESHOLD_DB-1;
-    recorder_frame(audio,THRESHOLD_DB,tick(&g,THRESHOLD_DB,false));
+    recorder_frame(audio,THRESHOLD_DB,tick(&g,THRESHOLD_DB,false),false);
     assert(!recording);
     for (unsigned i=1;i<=250;i++) {
-        recorder_frame(audio,high,tick(&g,high,i==250));
+        recorder_frame(audio,high,tick(&g,high,i==250),i==250);
         assert(recording && recorded_samples==320*i);
     }
     for (unsigned i=1;i<=250;i++) {
-        recorder_frame(audio,high,tick(&g,high,false));
+        recorder_frame(audio,high,tick(&g,high,false),false);
         assert(recording==(i<250));
     }
     assert(!sd_error && recorded_samples==160000);
-    recorder_frame(audio,high,tick(&g,high,false));
+    char path[64];
+    only_wav(path,160000); // last-frame speech preserves the first five seconds
+    recorder_frame(audio,high,tick(&g,high,false),false);
     assert(!recording);
-    recorder_frame(audio,low,tick(&g,low,false));
-    recorder_frame(audio,high,tick(&g,high,true));
+    recorder_frame(audio,low,tick(&g,low,false),false);
+    recorder_frame(audio,high,tick(&g,high,true),true);
     assert(recording && recorded_samples==320);
     for (unsigned i=1;i<=251;i++) {
-        recorder_frame(audio,low,tick(&g,low,true));
+        recorder_frame(audio,low,tick(&g,low,true),true);
         assert(recording==(i<=250));
     }
     assert(!sd_error && recorded_samples==252*320);
@@ -200,7 +222,7 @@ static void check_provisioning(void)
     assert(f_getfree("0:",&free_clusters,&fs)==FR_OK && free_clusters>125000u);
     assert(fs->fs_type==FS_FAT32 && fs->n_fats==2 && fs->csize==64);
     assert(control("REC_ON"));
-    recorder_frame(audio,50,false);
+    recorder_frame(audio,50,false,false);
     assert(control("REC_OFF"));
     assert(recorder_mount());
     uint8_t list[]={5,1},out[VALUE_MAX];
@@ -252,12 +274,24 @@ static void check_recovery(int exfat)
     assert(f_stat("0:/BEAN/1600000000-tf-001003.tmp",NULL)==FR_OK);
     assert(f_stat("0:/BEAN/1600000000-tf-001004.tmp",NULL)==FR_OK);
     assert(f_stat("0:/BEAN/other.tmp",NULL)==FR_OK && storage_skipped==2);
+    // Simulate losing power after the candidate closed, before unlink.
+    ima_header(data,0,0);
+    memcpy(data,"BVA1",4);
+    data[IMA_HEADER+2]=0;
+    put_file("0:/BEAN/1600000000-tf-001005.tmp",data,IMA_HEADER+IMA_BLOCK);
+    put_file("0:/BEAN/foreign.tmp",data,IMA_HEADER+IMA_BLOCK);
+    data[20]^=1;
+    put_file("0:/BEAN/1600000000-tf-001006.tmp",data,IMA_HEADER+IMA_BLOCK);
     assert(recorder_mount() && storage_recovered==before+2);
+    assert(f_stat("0:/BEAN/1600000000-tf-001005.tmp",NULL)==FR_NO_FILE);
+    assert(f_stat("0:/BEAN/1600000000-tf-001005.wav",NULL)==FR_NO_FILE);
+    assert(f_stat("0:/BEAN/foreign.tmp",NULL)==FR_OK);
+    assert(f_stat("0:/BEAN/1600000000-tf-001006.tmp",NULL)==FR_OK);
     // Interrupt a real recording after one persisted 128-block checkpoint.
     assert(control("REC_ON"));
-    for (unsigned i=0;i<210;i++) recorder_frame(audio,80,false);
+    for (unsigned i=0;i<210;i++) recorder_frame(audio,80,false,false);
     test_disk_remove();
-    for (unsigned i=0;i<12;i++) recorder_frame(audio,80,false);
+    for (unsigned i=0;i<12;i++) recorder_frame(audio,80,false,false);
     assert(!recording && !sd_mounted && sd_error);
     unsigned tries=storage_retries;
     recorder_service(0xffffffc0u);
@@ -271,7 +305,7 @@ static void check_recovery(int exfat)
     recorder_service(236);
     assert(sd_mounted && storage_recovered==before+3 && storage_last_error);
     assert(control("REC_ON"));
-    recorder_frame(audio,80,false);
+    recorder_frame(audio,80,false,false);
     assert(recorder_shutdown() && !recording);
     printf("PASS: %s interrupted write, wrap-safe remount backoff, recovery, tail and collision protection\n",
            exfat ? "exFAT":"FAT32");
@@ -298,6 +332,127 @@ static void only_wav(char *path,unsigned count)
     assert(recorder_request(BEAN_A4,list,2,out)==1 && out[0]==1);
 }
 
+static void assert_no_captures(void)
+{
+    DIR dir;
+    FILINFO item;
+    assert(f_opendir(&dir,"0:/BEAN")==FR_OK);
+    do {
+        assert(f_readdir(&dir,&item)==FR_OK);
+        assert(!strstr(item.fname,"-tf-"));
+    } while (item.fname[0]);
+    assert(f_closedir(&dir)==FR_OK);
+}
+
+static void check_voice_files(int exfat)
+{
+    test_disk_format(exfat);
+    assert(recorder_mount());
+    unsigned discarded=voice_discarded;
+    uint8_t out[VALUE_MAX],poll[]={0x30,0xa4,0};
+    assert(recorder_request(BEAN_A4,poll,3,out)>=3);
+    // Only the filtered result may confirm an automatic file.
+    for (int run=0;run<2;run++) {
+        recorder_frame(audio,40,false,false);
+        for (unsigned i=1;i<=250;i++) {
+            recorder_frame(audio,90,i<250,false);
+            assert(recording==(i<250));
+        }
+        assert(recorder_request(BEAN_A4,poll,1,out)==3 && out[1]==0x1b && !out[2]);
+        assert(recorder_request(BEAN_A4,poll,1,out)==3 && !out[1] && !out[2]);
+        assert_no_captures();
+    }
+    assert(voice_discarded==discarded+2);
+    for (int i=0;i<76;i++) assert(!recorder_key(false));
+    // A manual takeover after the first normal sync deadline retains audio.
+    for (unsigned i=0;i<230;i++) recorder_frame(audio,90,true,false);
+    assert(control("REC_ON"));
+    for (unsigned i=0;i<80;i++) recorder_frame(audio,40,false,false);
+    assert(recording && control("REC_OFF"));
+    char name[64];
+    only_wav(name,310*320);
+    for (unsigned i=0;i<250;i++) recorder_frame(audio,90,i<249,false);
+    assert(!recording && voice_discarded==discarded+3);
+    assert(recorder_mount());
+    only_wav(name,310*320); // no stale confirmation and no loss of older clips
+    // Pause is an explicit intervention too.
+    for (unsigned i=0;i<220;i++) recorder_frame(audio,90,true,false);
+    pause_recording();
+    assert(control("REC_ON"));
+    for (unsigned i=0;i<60;i++) recorder_frame(audio,40,false,false);
+    assert(recording && control("REC_OFF"));
+    assert(voice_discarded==discarded+3 && !sd_error);
+    printf("PASS: %s noise retries, no false save event, older WAV, App takeover and pause retained\n",
+           exfat ? "exFAT":"FAT32");
+}
+
+static void key_tick(bool pressed,bool loud)
+{
+    for (unsigned i=0;i<SAMPLES;i++) audio[i]=loud ? ((i&1) ? 100000 : -100000)*256 : 0;
+    assert(!recorder_key(pressed));
+    if (record_toggle && recording) detector_rearm();
+    bool active=process_frame(audio);
+    recorder_frame(audio,level_db,active,vad_result==1);
+}
+
+static void check_key_takeover(void)
+{
+    // The initial power-on press is ignored until the first stable release.
+    for (int i=0;i<260;i++) key_tick(true,false);
+    for (int i=0;i<3;i++) key_tick(false,false);
+    assert(!recording && !record_toggle);
+
+    enum { N=522, SIZE=IMA_HEADER+((N*320+IMA_SAMPLES-1)/IMA_SAMPLES)*IMA_BLOCK };
+    static uint8_t reference[SIZE],actual[SIZE];
+    for (unsigned pass=0;pass<2;pass++) {
+        test_disk_format(0);
+        assert(recorder_mount() && detector_init());
+        if (!pass) assert(control("REC_ON"));
+        for (unsigned frame=1;frame<=N;frame++) {
+            // Frame 250 is the automatic timeout, inside the first press.
+            // Include a fresh loud period immediately before the second press.
+            bool take=pass && frame>=248 && frame<=252;
+            bool stop=pass && frame>=N-6 && frame<=N-2;
+            key_tick(take || stop,frame==1 || frame>510);
+            assert(recording && !recording_paused && recorded_samples==320*frame);
+        }
+        if (pass) key_tick(false,true); // release confirmed on the next frame
+        else assert(control("REC_OFF"));
+        assert(!recording && !sd_error);
+        char path[64];
+        only_wav(path,N*320);
+        FIL file;
+        UINT read=0;
+        assert(f_open(&file,path,FA_READ)==FR_OK);
+        assert(f_read(&file,pass ? actual:reference,SIZE,&read)==FR_OK && read==SIZE);
+        assert(f_close(&file)==FR_OK);
+        if (!pass) {
+            detector_rearm();
+            key_tick(false,false);
+        }
+    }
+    assert(!memcmp(reference,actual,SIZE));
+    key_tick(false,true);
+    assert(!recording); // same loud period must not restart the file
+    key_tick(false,false);
+    key_tick(false,true);
+    assert(recording && recorded_samples==320);
+    for (int i=0;i<249;i++) key_tick(false,false);
+    assert(!recording && recorded_samples==80000);
+    // An idle click can itself cross the threshold. Do not stop on release.
+    for (int i=0;i<6;i++) key_tick(i<3,i==0);
+    for (int i=0;i<260;i++) key_tick(false,false);
+    assert(recording && recorded_samples==266*320);
+    for (int i=0;i<6;i++) key_tick(i<3,false);
+    assert(!recording);
+    // A contact bounce shorter than 60 ms must not take over.
+    key_tick(false,true);
+    key_tick(true,false);
+    for (int i=0;i<248;i++) key_tick(false,false);
+    assert(!recording && !sd_error);
+    puts("PASS: power-on key, takeover across deadline, exact WAV continuity, manual stop, immediate rearm and bounce");
+}
+
 static void check_pause_cut(int exfat)
 {
     // 20 ms, 240 ms, exact block boundary, after periodic sync.
@@ -306,7 +461,7 @@ static void check_pause_cut(int exfat)
     for (unsigned i=0;i<sizeof frames/sizeof frames[0];i++) {
         test_disk_format(exfat);
         assert(recorder_mount() && control("REC_ON"));
-        for (unsigned j=0;j<frames[i];j++) recorder_frame(audio,50,false);
+        for (unsigned j=0;j<frames[i];j++) recorder_frame(audio,50,false,false);
         pause_recording();
         test_disk_remove();
         assert(!recorder_shutdown() && !recording && !sd_mounted);
@@ -333,10 +488,10 @@ static void check_pause_audio(int exfat)
                 x=1664525u*x+1013904223u;
                 audio[i]=(int32_t)(x&0xffffff00u);
             }
-            recorder_frame(audio,50,false);
+            recorder_frame(audio,50,false,false);
             if (run && (j<=4 || j==12 || j==101 || j==201 || j==203 || j==FRAMES)) {
                 pause_recording();
-                recorder_frame(audio,90,false);
+                recorder_frame(audio,90,false,false);
                 if (j==FRAMES && run==2) break;
                 uint8_t resume=0x1f,out[VALUE_MAX];
                 if (j%2) assert(control("REC_ON"));
@@ -364,7 +519,7 @@ static void check_pause_errors(int exfat)
     for (cut=0;cut<32;cut++) {
         test_disk_format(exfat);
         assert(recorder_mount() && control("REC_ON"));
-        for (int i=0;i<12;i++) recorder_frame(audio,50,false);
+        for (int i=0;i<12;i++) recorder_frame(audio,50,false,false);
         test_disk_cut_after((int)cut);
         uint8_t pause=0x1c,out[VALUE_MAX];
         assert(recorder_request(BEAN_A4,&pause,1,out)==1);
@@ -397,7 +552,7 @@ static void check_power_cuts(int exfat)
         const char *older="0:/BEAN/1100000000-tf-000001.wav";
         put_file(older,data,sizeof data);
         assert(control("REC_ON"));
-        for (int i=0;i<210;i++) recorder_frame(audio,50,false);
+        for (int i=0;i<210;i++) recorder_frame(audio,50,false,false);
         assert(recorded_samples==67200);
         test_disk_cut_after((int)cut);
         bool ok=(cut&1) ? control("REC_OFF"):recorder_shutdown();
@@ -458,7 +613,7 @@ static void check_full_media(void)
         assert(recorder_request(BEAN_A4,del,sizeof name,out)==1 && !out[0]);
         assert(f_unlink("0:/FILL.BIN")==FR_OK);
         assert(control("REC_ON"));
-        recorder_frame(audio,80,false);
+        recorder_frame(audio,80,false,false);
         assert(control("REC_OFF") && !sd_error);
     }
     test_disk_remove();
@@ -474,24 +629,24 @@ static void check_segments(int automatic)
 {
     test_disk_format(automatic);
     assert(recorder_mount());
-    recorder_frame(audio,0,false);
+    recorder_frame(audio,0,false,false);
     if (!automatic) assert(control("REC_ON"));
     unsigned before=recording_segments;
     // No scaled-down timeout. Encode a real hour (57,600,000 samples).
-    for (unsigned i=0;i<180000;i++) recorder_frame(audio,85,automatic);
+    for (unsigned i=0;i<180000;i++) recorder_frame(audio,85,automatic,automatic);
     assert(recording && recorded_samples==57600000u && recording_segments==before);
     if (!automatic) {
         uint8_t out[VALUE_MAX], pause=0x1c, resume=0x1f;
         assert(recorder_request(BEAN_A4,&pause,1,out)==1 && !out[0]);
-        for (int i=0;i<50;i++) recorder_frame(audio,0,false);
+        for (int i=0;i<50;i++) recorder_frame(audio,0,false,false);
         assert(recording_paused && recorded_samples==57600000u && recording_segments==before);
         assert(recorder_request(BEAN_A4,&resume,1,out)==1 && !out[0]);
     }
     for (unsigned i=0;i<SAMPLES;i++) audio[i]=1234*65536;
-    recorder_frame(audio,85,automatic);
+    recorder_frame(audio,85,automatic,false);
     memset(audio,0,sizeof audio);
     assert(recording && recorded_samples==320 && recording_segments==before+1);
-    if (automatic) recorder_frame(audio,0,false);
+    if (automatic) recorder_frame(audio,0,false,false);
     else assert(control("REC_OFF"));
     assert(!recording && !sd_error);
     uint8_t req[]={5,1},out[VALUE_MAX];
@@ -595,7 +750,7 @@ static void check_battery(void)
     power_voltage(3800);
     assert(recorder_mount());
     assert(control("REC_ON"));
-    recorder_frame(audio,85,false);
+    recorder_frame(audio,85,false,false);
     uint8_t pause=0x1c, out[VALUE_MAX];
     assert(recorder_request(BEAN_A4,&pause,1,out)==1 && !out[0]);
     for (unsigned i=0;i<2;i++) power_voltage(3350);
@@ -623,7 +778,7 @@ static void check_adc_guards(void)
     test_disk_format(0);
     unsigned before=test_write_calls;
     record_toggle=1;
-    recorder_frame(audio,95,true);
+    recorder_frame(audio,95,true,false);
     assert(!recording && !recorder_mount() && !control("REC_ON"));
     assert(!power_can_transfer() && before==test_write_calls);
     power_voltage(3400);
@@ -633,17 +788,17 @@ static void check_adc_guards(void)
     uint8_t out[VALUE_MAX],pause=0x1c,resume=0x1f,discard=0x1e;
     for (int paused=0;paused<2;++paused) {
         assert(control("REC_ON"));
-        recorder_frame(audio,90,false);
+        recorder_frame(audio,90,false,false);
         if (paused) assert(recorder_request(BEAN_A4,&pause,1,out)==1 && !out[0]);
         power_voltage(0);
         assert(!power_can_write() && !power_can_transfer() && !control("REC_ON"));
         assert(recorder_request(BEAN_A4,&discard,1,out)==1 && out[0]);
         assert(recorder_request(BEAN_A4,&resume,1,out)==1 && out[0]);
         power_voltage(0);
-        recorder_frame(audio,90,false);
+        recorder_frame(audio,90,false,false);
         assert(recording && !bean_power.adc_fault);
         power_voltage(0);
-        recorder_frame(audio,90,false);
+        recorder_frame(audio,90,false,false);
         assert(!recording && bean_power.adc_fault && !control("REC_ON"));
         before=test_write_calls;
         recorder_service(100);
@@ -651,12 +806,12 @@ static void check_adc_guards(void)
         for (int i=0;i<3;++i) power_voltage(3800);
     }
     assert(control("REC_ON"));
-    recorder_frame(audio,90,false);
+    recorder_frame(audio,90,false,false);
     power_voltage(0);
     power_voltage(3399);
     assert(!power_can_write() && !power_should_stop());
     power_voltage(0);
-    recorder_frame(audio,90,false);
+    recorder_frame(audio,90,false,false);
     assert(bean_power.adc_fault && !recording && !power_can_write());
     power_voltage(3800);
     power_voltage(0);
@@ -672,7 +827,7 @@ static void check_adc_guards(void)
     for (int i=0;i<3;++i) power_voltage(3700);
     assert(power_can_transfer());
     assert(control("REC_ON"));
-    recorder_frame(audio,90,false);
+    recorder_frame(audio,90,false,false);
     for (unsigned f=0;f<35;++f) power_inputs(f,true,1);
     assert(power_external_ready());
     power_inputs(35,true,0);
@@ -682,9 +837,9 @@ static void check_adc_guards(void)
     assert(!recording && bean_power.charger_fault && !control("REC_ON"));
     for (unsigned f=40;f<70;++f) power_inputs(f,true,1);
     assert(power_external_ready() && control("REC_ON"));
-    recorder_frame(audio,90,false);
+    recorder_frame(audio,90,false,false);
     for (unsigned i=0;i<3;++i) power_voltage(3380);
-    recorder_frame(audio,90,false);
+    recorder_frame(audio,90,false,false);
     assert(!recording && bean_power.critical && !power_external_ready());
     assert(!power_release_requested());
     power_inputs(70,true,3);
@@ -748,7 +903,7 @@ static void check_list_expiry(int exfat)
     assert(recorder_mount());
     for (int i=0;i<2;++i) {
         assert(control("REC_ON"));
-        recorder_frame(audio,45,false);
+        recorder_frame(audio,45,false,false);
         assert(control("REC_OFF"));
     }
     uint8_t list[]={5,1},out[VALUE_MAX],read[REQUEST_MAX]={2};
@@ -760,7 +915,7 @@ static void check_list_expiry(int exfat)
     // A long download can keep the same directory for many minutes.
     // Reading a block after 120 seconds must extend its life.
     for (unsigned t=1;t<=9000;++t) {
-        recorder_frame(audio,45,false);
+        recorder_frame(audio,45,false,false);
         recorder_service(t);
         if (t==6000) assert(recorder_request(BEAN_FILE,read,n-2,out)>15 && !out[0]);
     }
@@ -769,11 +924,11 @@ static void check_list_expiry(int exfat)
     // Abandon the listing as on a radio reset. The clock must eventually
     // be persisted, but only after power recovers.
     for (unsigned t=9001;t<18000;++t) {
-        recorder_frame(audio,45,false);
+        recorder_frame(audio,45,false,false);
         recorder_service(t);
     }
     power_voltage(3500);
-    recorder_frame(audio,45,false);
+    recorder_frame(audio,45,false,false);
     recorder_service(18000);
     assert(test_write_calls==writes);
     assert(recorder_request(BEAN_A4,list,2,out)==1 && out[0]==5);
@@ -912,6 +1067,7 @@ int main(int argc, char **argv)
 {
     power_init();
     power_voltage(3800);
+    check_green_light();
     check_provisioning();
     check_recovery(0);
     check_recovery(1);
@@ -966,6 +1122,7 @@ int main(int argc, char **argv)
     assert(detector_init());
     test_disk_format(0);
     assert(recorder_mount());
+    unsigned discarded=voice_discarded;
     for (unsigned frame=0; frame<300; ++frame) {
         for (unsigned i=0; i<SAMPLES; ++i) {
             double t=6.28318530718*((frame%50)*SAMPLES+i)/48000.0;
@@ -973,21 +1130,21 @@ int main(int argc, char **argv)
             audio[i]=(int32_t)(55000*chord)*256;
         }
         bool on=process_frame(audio);
-        recorder_frame(audio,level_db,on);
+        recorder_frame(audio,level_db,on,vad_result==1);
         assert(level_db>THRESHOLD_DB && vad_result!=1);
         assert(on == (frame+1 < TIMEOUT_MS/FRAME_MS));
         assert(recording==on && !sd_error);
     }
-    assert(recorded_samples==80000);
+    assert(recorded_samples==80000 && voice_discarded==discarded+1);
+    assert(recorder_mount());
     uint8_t req[REQUEST_MAX]={1}, reply[VALUE_MAX];
-    size_t n=recorder_request(BEAN_FILE,req,7,reply);
-    assert(n>15 && !reply[0] && n-15<=sizeof req-7);
-    memcpy(req+7,reply+15,n-15);
-    req[0]=2;
-    assert(recorder_request(BEAN_FILE,req,n-8,reply)>=75 && !reply[0]);
-    assert(!memcmp(reply+15,"RIFF",4) && get32(reply+63)==80000);
-    puts("PASS: 6 s sustained chord, VAD rejected, auto WAV readback exactly 5 s");
+    assert(recorder_request(BEAN_FILE,req,7,reply)==15 && reply[0]==1);
+    assert_no_captures();
+    puts("PASS: 6 s sustained chord, one rejection at 5 s, no WAV or TMP after remount");
     check_auto_timeouts();
+    check_key_takeover();
+    check_voice_files(0);
+    check_voice_files(1);
     assert(detector_init());
     memset(audio,0,sizeof audio);
     for (int i=0;i<260;i++) process_frame(audio);

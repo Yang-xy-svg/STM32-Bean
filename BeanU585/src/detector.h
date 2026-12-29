@@ -21,6 +21,7 @@ void gate_finish(Gate *g, float db, bool voice);
 bool normalize_adf_frame(int32_t *words);
 float measure(const int32_t *words, int16_t *pcm);
 bool detector_init(void);
+void detector_rearm(void);
 bool process_frame(const int32_t *words);
 
 extern volatile float level_db;

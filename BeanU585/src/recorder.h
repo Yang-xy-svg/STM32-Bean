@@ -9,7 +9,9 @@ void recorder_pair_clear(void);
 extern volatile unsigned sd_mounted, sd_error, recording, record_toggle, recorded_samples;
 bool recorder_mount(void);
 void recorder_overrun(uint32_t dropped);
-void recorder_frame(const int32_t *words, float level, bool active);
+// speech is the filtered VAD result for this frame, not the open gate.
+void recorder_frame(const int32_t *words, float level, bool active, bool speech);
+extern volatile unsigned voice_discarded;
 size_t recorder_request(uint8_t op, const uint8_t *data, size_t n, uint8_t *out);
 
 /* No radio or boot code sets this maintenance latch. */
