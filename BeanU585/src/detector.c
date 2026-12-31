@@ -1,4 +1,5 @@
 #include "detector.h"
+#include "power.h"
 #include "fvad.h"
 #include <math.h>
 #include <stddef.h>
@@ -24,7 +25,16 @@ void gate_finish(Gate *g, float db, bool voice)
     if (!g->active) return;
     g->no_voice_ms = voice ? 0 : g->no_voice_ms + FRAME_MS;
     g->quiet_ms = db < THRESHOLD_DB ? g->quiet_ms + FRAME_MS : 0;
-    if (g->no_voice_ms >= TIMEOUT_MS || g->quiet_ms > TIMEOUT_MS) {
+    // A long initial window may span more than five seconds of quiet.
+    // Accept speech even on its last frame before applying the stop timers.
+    if (voice && !g->confirmed) {
+        g->confirmed = true;
+        if (g->quiet_ms > TIMEOUT_MS) g->quiet_ms = 0;
+    }
+    bool expired = g->confirmed
+        ? (g->no_voice_ms >= TIMEOUT_MS || g->quiet_ms > TIMEOUT_MS)
+        : g->no_voice_ms >= voice_window_seconds * 1000u;
+    if (expired) {
         g->active = false;
         g->inhibited = db > THRESHOLD_DB;
     }
@@ -169,6 +179,16 @@ void detector_rearm(void)
 
 bool process_frame(const int32_t *words)
 {
+    // Stable external power disables voice triggering, even after charging
+    // ends. Keep metering, and never inherit an old VAD window on unplug.
+    if (bean_power.docked) {
+        float db=measure(words,NULL);
+        level_db=db;
+        gate=(Gate){.inhibited=db>THRESHOLD_DB};
+        status=gate;
+        vad_raw=vad_result=-1;
+        return false;
+    }
     float db;
     if (gate.active) {
         db = measure(words, pcm);

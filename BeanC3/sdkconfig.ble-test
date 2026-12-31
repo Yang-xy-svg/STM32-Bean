@@ -1,0 +1,4 @@
+# Apply after sdkconfig.defaults, in a dedicated build directory only.
+CONFIG_BEAN_BLE_TEST=y
+CONFIG_BT_NIMBLE_SECURITY_ENABLE=n
+CONFIG_BEAN_A4_WIFI=n

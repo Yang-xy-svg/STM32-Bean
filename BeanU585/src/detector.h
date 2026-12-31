@@ -5,6 +5,7 @@
 #define FRAME_MS 20u
 #define SAMPLES 960u
 extern unsigned threshold_db;
+extern unsigned voice_window_seconds;
 #define THRESHOLD_DB ((float)threshold_db)
 #define CAL_OFFSET_DB 0.0f
 #define VAD_GAIN 4
@@ -12,7 +13,7 @@ extern unsigned threshold_db;
 #define TIMEOUT_MS 5000u
 
 typedef struct {
-    bool active, inhibited;
+    bool active, inhibited, confirmed;
     unsigned no_voice_ms, quiet_ms;
 } Gate;
 

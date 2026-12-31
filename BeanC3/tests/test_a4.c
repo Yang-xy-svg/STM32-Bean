@@ -1,5 +1,6 @@
 #include "../main/a4.h"
 #include "../main/bridge.h"
+#include "../main/ble_profile.h"
 #include "recorder.h"
 #include "power.h"
 #include "bean_wav.h"
@@ -10,10 +11,12 @@
 
 bool a4_set_name(const uint8_t *p,size_t n) { return a4_valid_name(p,n); }
 static bool ap_on, connected, simulate_drop, pipe_client;
+static unsigned agntora_ap_requests;
 static uint8_t wire[65536], incoming[12];
 static size_t wire_used, remaining;
 
 bool a4_ap(bool enable) { ap_on=enable; return !enable; }
+bool a4_agntora_ap(void) { ++agntora_ap_requests; ap_on=true; return true; }
 bool a4_ap_active(void) { return ap_on; }
 unsigned a4_session_ap(uint8_t *key)
 {
@@ -61,7 +64,7 @@ static bool cmd(unsigned op,const void *data,size_t n)
 static void ack(unsigned op)
 {
     assert(a.used>=5 && !memcmp(a.bytes,"\xff\x55\xaa",3) && a.bytes[4]==op);
-    a.used=a.sent=0;
+    a4_reply_sent(&a);
 }
 
 static void control(unsigned op)
@@ -92,6 +95,91 @@ static void check_names_and_framing(void)
         a4_step(&a); ack(0x2f);
         assert(!a.listing && !in.len);
     }
+}
+
+static void check_routes(void)
+{
+    const uint8_t svc[]={BEAN_NUS_UUID(1)},rx[]={BEAN_NUS_UUID(2)},tx[]={BEAN_NUS_UUID(3)};
+    const uint8_t canonical[]={0x6e,0x40,0,1,0xb5,0xa3,0xf3,0x93,
+                               0xe0,0xa9,0xe5,0x0e,0x24,0xdc,0xca,0x9e};
+    assert(sizeof svc==16 && sizeof rx==16 && sizeof tx==16);
+    for (unsigned j=0;j<16;j++) {
+        assert(svc[j]==canonical[15-j]);
+        assert(rx[j]==(j==12 ? 2:svc[j]) && tx[j]==(j==12 ? 3:svc[j]));
+    }
+    for (unsigned i=0;i<2;i++) {
+        uint8_t first=i ? CHANNEL_NUS:CHANNEL_FFF;
+        uint8_t other=i ? CHANNEL_FFF:CHANNEL_NUS;
+        BleRoute r={0};
+        assert(!route_accept(&r,first));
+        assert(!route_subscribe(&r,other,true) && !route_accept(&r,first));
+        assert(!route_subscribe(&r,first,true) && route_accept(&r,first));
+        r.fragment=first;
+        assert(!route_accept(&r,other) && route_accept(&r,first));
+        r.fragment=0;
+        r.active=first;
+        assert(!route_accept(&r,other) && route_accept(&r,first));
+        assert(!route_subscribe(&r,other,false) && r.active==first);
+        assert(!route_subscribe(&r,other,true) && r.active==first);
+        assert(route_subscribe(&r,first,false) && !r.active && route_accept(&r,other));
+        r.fragment=other;
+        assert(route_subscribe(&r,other,false) && !r.fragment && !r.subscribed);
+    }
+}
+
+static void check_agntora(const char *path,const uint8_t *wav,size_t size)
+{
+    check_routes();
+    a.agntora=true;
+    unsigned opened=agntora_ap_requests;
+    control(0x21);
+    assert(a.bytes[5]==1 && agntora_ap_requests==opened+1);
+    control(0x23);
+    assert(!ap_on);
+    uint8_t start[]={255,85,170,2,0,8,0};
+    uint8_t resume[31];
+    memcpy(resume,path,27);
+    for (int split=1;split<=7;split++) {
+        A4Input in={0};
+        assert(cmd(7,path,27)); ack(0x2d);
+        assert(a4_input(&a,&in,start,split,100)==(split>=6 ? 1:0));
+        if (split<7) assert(a4_input(&a,&in,start+split,7-split,200)==(split==6 ? 0:1));
+        assert(a.sending && !in.len);
+        a4_step(&a);
+        assert(a.used==480 && !memcmp(a.bytes,wav,480));
+        control(0x48);
+    }
+    assert(cmd(7,path,27)); ack(0x2d);
+    start[6]=1;
+    assert(!a4_write(&a,start,sizeof start) && !a.sending);
+    start[6]=0;
+    assert(!cmd(8,"../",3) && !a.prepared && !cmd(8,NULL,0));
+    const uint32_t offsets[]={0,1,259,480,8193,(uint32_t)size-1,(uint32_t)size,0xffffffffu};
+    for (unsigned i=0;i<sizeof offsets/sizeof *offsets;i++) {
+        unsigned pos=offsets[i];
+        for (int k=0;k<4;k++) resume[27+k]=(uint8_t)(pos>>(24-8*k));
+        assert(cmd(8,resume,sizeof resume));
+        if (pos>=size) {
+            ack(8); assert(a.bytes[5]==1 && !a.prepared && !cmd(8,NULL,0));
+            continue;
+        }
+        ack(0x2d);
+        assert(!memcmp(a.bytes+5,"\x00\x00\x20\x3c",4) && a.offset==pos);
+        assert(a4_write(&a,start,sizeof start));
+        while (pos<size) {
+            a4_step(&a);
+            assert(a.used && a.used<=size-pos && !memcmp(a.bytes,wav+pos,a.used));
+            pos+=a.used;
+            a.used=0;
+        }
+        a4_step(&a); ack(9);
+    }
+    memset(resume+27,0,4);
+    for (int i=0;i<3;i++) power_voltage(3500);
+    assert(cmd(8,resume,sizeof resume)); ack(0x0b); assert(!a.prepared);
+    for (int i=0;i<3;i++) power_voltage(3800);
+    a.agntora=false;
+    fprintf(stderr,"PASS Agntora: NUS UUIDs, CCCD routing, AP selection, START splits, resume byte match, stale offset, low power\n");
 }
 
 static void check_preemption(const char *path)
@@ -474,13 +562,30 @@ void check_a4(void)
     assert(!cmd(0x1b,NULL,0) && !recording);
     power_init(); power_voltage(3800);
     control(0x17);
-    assert(!memcmp(a.bytes+5,"Bean-A4-0.5",11));
+    assert(a.bytes[3]==13 && !memcmp(a.bytes+5,"Bean-A4-0.5.3",13));
     assert(cmd(0xf6,"bean",4)); ack(0xf6);
     assert(cmd(0x13,"\x65\x53\xf1\x00",4)); ack(0x13);
     control(0x2e);
     assert(a.bytes[3]==8 && a.bytes[17]==0x2f);
+    uint8_t capacity_reply[18],battery_reply[12];
+    memcpy(capacity_reply,a.bytes,sizeof capacity_reply);
+    assert(cmd(1,NULL,0) && a.used==12 && a.bytes[5]<100);
+    memcpy(battery_reply,a.bytes,sizeof battery_reply);
+    assert(cmd(0x2e,NULL,0) && a.capacity_pending);
+    assert(!cmd(0x2e,NULL,0) && !cmd(0x1b,NULL,0));
+    assert(!memcmp(battery_reply,a.bytes,sizeof battery_reply));
+    ack(1);
+    assert(!a.capacity_pending && a.used==18 && !memcmp(a.bytes,capacity_reply,18));
+    ack(0x2e);
+    assert(!a.used && !a.sent);
+    assert(cmd(1,NULL,0) && cmd(0x2e,NULL,0));
+    control(0x48);
+    assert(!a.capacity_pending && !a.used);
     control(0x1a); assert(a.bytes[5]==0);
     control(0x1b);
+    assert(cmd(1,NULL,0) && !cmd(0x2e,NULL,0) && !a.capacity_pending);
+    ack(1);
+    assert(!a.used);
     for (int i=0;i<26;i++) recorder_frame(audio,55,false,false);
     control(0x1c);
     for (int i=0;i<50;i++) recorder_frame(audio,85,true,false);
@@ -531,6 +636,7 @@ void check_a4(void)
     }
     a4_step(&a); ack(9);
     assert(get32(wav+48)==16000);
+    check_agntora(path,wav,sizeof wav);
     assert(cmd(0x43,path,27)); a4_step(&a);
     assert(a.wifi && a.used==480); control(0x47);
     put32((uint8_t *)path+27,8123);

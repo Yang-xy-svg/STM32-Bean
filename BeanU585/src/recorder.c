@@ -31,6 +31,28 @@ bool recorder_pair_light(uint32_t frame,bool normal)
     return pair_led(&display,frame,normal || !boot_done);
 }
 
+unsigned recorder_green_duty(uint32_t frame,bool steady)
+{
+    static uint32_t start;
+    static bool breathing;
+    bool on=recorder_pair_light(frame,steady);
+    // Keep even the dark intervals between pairing digits free of PWM.
+    // power_inputs clears charge on unplug or any non-charging STAT code.
+    if (on || display.active || bean_power.charge!=1) {
+        breathing=false;
+        return on ? GREEN_PWM_TICKS : 0;
+    }
+    if (!breathing) {
+        start=frame;
+        breathing=true;
+    }
+    // 128 x 20 ms. Square the triangle for a softer fade at low levels.
+    // Stay inside (0, GREEN_PWM_TICKS) so PWM runs through both extrema.
+    unsigned phase=(frame-start)%128u;
+    unsigned level=phase<=64u ? phase : 128u-phase;
+    return 4u+level*level*15u/16u;
+}
+
 void recorder_pair_clear(void)
 {
     display=(PairDisplay){0};
@@ -42,7 +64,7 @@ static char filename[48], temp_path[64], read_name[48];
 static bool gate_active, auto_recording;
 static bool voice_pending;
 volatile unsigned voice_discarded;
-enum { VOICE_WINDOW=IMA_RATE*TIMEOUT_MS/1000u, SYNC_BYTES=128u*IMA_BLOCK };
+enum { SYNC_BYTES=128u*IMA_BLOCK };
 // A provisional .tmp must never be recovered as a published RIFF file.
 #define PENDING_TAG "BVA1"
 // Keep an automatic file open through press and release debounce. Its
@@ -170,6 +192,7 @@ bool recorder_key(bool pressed)
     return false;
 }
 unsigned threshold_db=75;
+unsigned voice_window_seconds=5;
 volatile unsigned sd_mounted, sd_error, recording, record_toggle, recorded_samples;
 
 static bool check(FRESULT r)
@@ -525,8 +548,19 @@ static bool finish(void)
     return true;
 }
 
+static void stop_automatic(bool reject)
+{
+    if (reject) {
+        if (discard_audio()) ++voice_discarded;
+    } else if (finish() && saved) {
+        local_event(0x1d,0);
+    }
+}
+
 void recorder_frame(const int32_t *words, float level, bool active, bool speech)
 {
+    // Block stale detector results at the recording boundary as well.
+    if (bean_power.docked) active=speech=false;
     // Do not restart automatically after a manual stop or media error.
     bool rising=active && !gate_active;
     gate_active=active;
@@ -544,8 +578,15 @@ void recorder_frame(const int32_t *words, float level, bool active, bool speech)
         } else if (begin(false)) local_event(0x1b,0);
     } else if (rising && !recording && begin(true)) local_event(0x1b,0);
     if (!recording || recording_paused) return;
-    // Count from the threshold-crossing frame. A hit on frame 250 counts.
-    if (voice_pending && speech && samples<VOICE_WINDOW && !accept_audio()) return;
+    // End only automatic clips on debounced VBUS. Respect an in-flight
+    // takeover press and never publish a still-unconfirmed temporary file.
+    if (bean_power.docked && auto_recording && !key_holds_auto) {
+        stop_automatic(voice_pending);
+        return;
+    }
+    // Count the crossing frame and include the last frame of the window.
+    const unsigned window=IMA_RATE*voice_window_seconds;
+    if (voice_pending && speech && samples<window && !accept_audio()) return;
     // Rotate immediately before the first frame of the new segment. A stop
     // exactly at the boundary must not create an empty successor.
     if (samples>=SEGMENT_SAMPLES) {
@@ -561,11 +602,8 @@ void recorder_frame(const int32_t *words, float level, bool active, bool speech)
     recorded_samples=samples;
     // A valid short press straddling the deadline can still take over.
     if (!auto_recording || key_holds_auto) return;
-    if (voice_pending && samples>=VOICE_WINDOW) {
-        if (discard_audio()) ++voice_discarded;
-    } else if (!active && finish() && saved) {
-        local_event(0x1d,0);
-    }
+    if (voice_pending && samples>=window) stop_automatic(true);
+    else if (!active) stop_automatic(false);
 }
 
 bool recorder_shutdown(void)
@@ -788,6 +826,18 @@ static size_t a4_request(const uint8_t *p, size_t n, uint8_t *out)
 {
     out[0]=1;
     if (!n || n>REQUEST_MAX) return 1;
+    if (p[0]==BEAN_VAD) {
+        if (!valid_vad_request(p+1,n-1)) return 1;
+        if (n==6) {
+            if (recording || recording_paused) return 1;
+            threshold_db=p[4];
+            voice_window_seconds=p[5];
+        }
+        out[0]=0;
+        out[1]=(uint8_t)threshold_db;
+        out[2]=(uint8_t)voice_window_seconds;
+        return 3;
+    }
     if (p[0]==5 && n==2 && p[1]<=1) return list_entry(p[1],out);
     if (p[0]==0x30 && n==3 && (p[1]==0xa4 || p[1]==0xa5) && p[2]<=1) {
         // A4 starts a fresh session. A5 refreshes after long transfers,

@@ -6,6 +6,10 @@ try {
     if ($LASTEXITCODE) { throw 'gcc failed' }
     .\test.exe
     if ($LASTEXITCODE) { throw 'Protocol test failed' }
+    gcc -std=c11 -Wall -Wextra -Werror -O2 -I../../Common -I../../BeanU585/src test_ble_open.c test_a4.c test_spi.c ../main/a4.c ../main/a4_sync.c ../../Common/protocol.c ../../BeanU585/src/recorder.c ../../BeanU585/src/power.c ../../BeanU585/src/ima.c ../../BeanU585/tests/ramdisk.c -DBEAN_TEST_DISK -DCONFIG_BEAN_BLE_TEST=1 -I../../BeanU585/vendor/fatfs ../../BeanU585/vendor/fatfs/ff.c ../../BeanU585/vendor/fatfs/ffunicode.c -o test_ble_open.exe
+    if ($LASTEXITCODE) { throw 'BLE test profile compilation failed' }
+    .\test_ble_open.exe
+    if ($LASTEXITCODE) { throw 'BLE test profile failed' }
     if ($Sync) {
         $classes = Join-Path $PSScriptRoot '..\build\sync-tests'
         $sources = @('..\android\BeanReceiver.java','SyncInterop.java')

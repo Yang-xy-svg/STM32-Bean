@@ -57,7 +57,21 @@ int a4_recv_tcp(uint8_t *p,size_t n)
     return k<0 && (errno==EAGAIN || errno==EWOULDBLOCK) ? 0:-1;
 }
 
-static bool open_ap(bool enable,const uint8_t *key)
+// The Android native service sends CONNECT to a fixed host and port.
+// Legacy FFF0 and E0 clients continue to use the original private subnet.
+static bool configure_network(bool agntora)
+{
+    esp_netif_ip_info_t info={0};
+    info.ip.addr=agntora ? ESP_IP4TOADDR(192,168,1,80):ESP_IP4TOADDR(192,168,4,1);
+    info.gw=info.ip;
+    info.netmask.addr=ESP_IP4TOADDR(255,255,255,0);
+    esp_err_t rc=esp_netif_dhcps_stop(ap_interface);
+    if (rc!=ESP_OK && rc!=ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED) return false;
+    if (esp_netif_set_ip_info(ap_interface,&info)!=ESP_OK) return false;
+    return esp_netif_dhcps_start(ap_interface)==ESP_OK;
+}
+
+static bool open_ap(bool enable,const uint8_t *key,bool agntora)
 {
     if (!enable) {
         a4_stop_tcp();
@@ -69,6 +83,7 @@ static bool open_ap(bool enable,const uint8_t *key)
     }
     ap_activity=esp_timer_get_time();
     if (server>=0) return !key;
+    const uint16_t port=agntora ? 5000:CONFIG_BEAN_A4_PORT;
     if (!CONFIG_BEAN_A4_PORT) return false;
     wifi_config_t cfg={.ap={.ssid="HFTC_AP",.channel=1,.max_connection=1,
                             .authmode=WIFI_AUTH_WPA2_PSK}};
@@ -79,6 +94,12 @@ static bool open_ap(bool enable,const uint8_t *key)
         if (nvs_open("bean",NVS_READONLY,&h)!=ESP_OK) return false;
         size_t size=sizeof cfg.ap.password;
         r=nvs_get_str(h,"ap_psk",(char *)cfg.ap.password,&size);
+        if (r==ESP_OK && agntora) {
+            // Optional factory-provisioned SSID. Never default to an open AP.
+            size_t len=sizeof cfg.ap.ssid;
+            esp_err_t ssid=nvs_get_str(h,"app_ssid",(char *)cfg.ap.ssid,&len);
+            if (ssid!=ESP_ERR_NVS_NOT_FOUND && (ssid!=ESP_OK || len<2)) r=ESP_FAIL;
+        }
         nvs_close(h);
         if (r!=ESP_OK || size<9) return false;
     }
@@ -92,7 +113,8 @@ static bool open_ap(bool enable,const uint8_t *key)
         if (esp_wifi_init(&init)!=ESP_OK) return false;
         initialized=true;
     }
-    if (esp_wifi_set_storage(WIFI_STORAGE_RAM)!=ESP_OK ||
+    if (!configure_network(agntora) ||
+        esp_wifi_set_storage(WIFI_STORAGE_RAM)!=ESP_OK ||
         esp_wifi_set_mode(WIFI_MODE_AP)!=ESP_OK ||
         esp_wifi_set_config(WIFI_IF_AP,&cfg)!=ESP_OK || esp_wifi_start()!=ESP_OK) return false;
     started=true;
@@ -102,7 +124,7 @@ static bool open_ap(bool enable,const uint8_t *key)
         a4_ap(false);
         return false;
     }
-    struct sockaddr_in addr={.sin_family=AF_INET,.sin_port=htons(CONFIG_BEAN_A4_PORT),
+    struct sockaddr_in addr={.sin_family=AF_INET,.sin_port=htons(port),
                               .sin_addr.s_addr=htonl(INADDR_ANY)};
     server=socket(AF_INET,SOCK_STREAM,0);
     int reuse=1;
@@ -111,7 +133,8 @@ static bool open_ap(bool enable,const uint8_t *key)
         listen(server,1)<0) { a4_ap(false); return false; }
     return true;
 }
-bool a4_ap(bool enable) { return open_ap(enable,NULL); }
+bool a4_ap(bool enable) { return open_ap(enable,NULL,false); }
+bool a4_agntora_ap(void) { return open_ap(true,NULL,true); }
 bool a4_ap_active(void) { return started; }
 
 unsigned a4_session_ap(uint8_t *key)
@@ -124,7 +147,7 @@ unsigned a4_session_ap(uint8_t *key)
         key[2*i]="0123456789abcdef"[random[i]>>4];
         key[2*i+1]="0123456789abcdef"[random[i]&15];
     }
-    return open_ap(true,key) ? CONFIG_BEAN_A4_PORT:0;
+    return open_ap(true,key,false) ? CONFIG_BEAN_A4_PORT:0;
 }
 
 void a4_wifi_idle(int64_t now,bool busy)
@@ -137,6 +160,7 @@ int a4_recv_tcp(uint8_t *p,size_t n) { (void)p; (void)n; return -1; }
 unsigned a4_session_ap(uint8_t *key) { (void)key; return 0; }
 void a4_wifi_idle(int64_t now,bool busy) { (void)now; (void)busy; }
 bool a4_ap(bool enable) { return !enable; }
+bool a4_agntora_ap(void) { return false; }
 bool a4_ap_active(void) { return false; }
 bool a4_tcp_ready(void) { return false; }
 int a4_send_tcp(const uint8_t *p,size_t n) { (void)p; (void)n; return -1; }

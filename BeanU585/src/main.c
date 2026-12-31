@@ -13,12 +13,47 @@ volatile unsigned battery_mv, battery_adc_errors, vdda_mv, vbus_present, charge_
 static volatile unsigned produced;
 volatile uint32_t led_enabled = 1; // Set to 0 in Watch for current measurements.
 
+// TIM1 is dedicated to D2. Use plain GPIO for startup, pairing and power-off.
+static void green_write(unsigned duty)
+{
+    bool pwm=(RCC->APB2ENR & RCC_APB2ENR_TIM1EN)!=0;
+    if (!duty || duty>=GREEN_PWM_TICKS) {
+        GPIOA->BSRR=duty ? LED_PWR : LED_PWR<<16;
+        if (pwm) {
+            GPIOA->MODER=(GPIOA->MODER & ~GPIO_MODER_MODE8)|GPIO_MODER_MODE8_0;
+            TIM1->CR1=0;
+            RCC->APB2SMENR &= ~RCC_APB2SMENR_TIM1SMEN;
+            RCC->APB2ENR &= ~RCC_APB2ENR_TIM1EN;
+        }
+        return;
+    }
+    if (pwm) {
+        TIM1->CCR1=duty;
+        return;
+    }
+
+    // PA8 AF1 = TIM1_CH1. 9 kHz running, 2.25 kHz with HPRE /4 in WFI.
+    // Preload the compare value, no timer IRQ or extra CPU wakeups.
+    RCC->APB2ENR |= RCC_APB2ENR_TIM1EN;
+    (void)RCC->APB2ENR;
+    RCC->APB2SMENR |= RCC_APB2SMENR_TIM1SMEN;
+    TIM1->CR1=TIM_CR1_ARPE;
+    TIM1->PSC=0;
+    TIM1->ARR=GREEN_PWM_TICKS-1u;
+    TIM1->CCMR1=TIM_CCMR1_OC1PE|TIM_CCMR1_OC1M_2|TIM_CCMR1_OC1M_1;
+    TIM1->CCR1=duty;
+    TIM1->EGR=TIM_EGR_UG;
+    TIM1->CCER=TIM_CCER_CC1E;
+    TIM1->BDTR=TIM_BDTR_MOE;
+    TIM1->CR1 |= TIM_CR1_CEN;
+    GPIOA->AFR[1]=(GPIOA->AFR[1] & ~GPIO_AFRH_AFSEL8)|GPIO_AFRH_AFSEL8_0;
+    GPIOA->MODER=(GPIOA->MODER & ~GPIO_MODER_MODE8)|GPIO_MODER_MODE8_1;
+}
+
 static void led_write(bool active)
 {
-    uint32_t now=produced;
-    bool green=recorder_pair_light(now,power_led_enabled!=0);
-    GPIOA->BSRR = ((active && led_enabled) ? LED_REC : LED_REC<<16) |
-                  (green ? LED_PWR : LED_PWR<<16);
+    GPIOA->BSRR=(active && led_enabled) ? LED_REC : LED_REC<<16;
+    green_write(recorder_green_duty(produced,power_led_enabled!=0));
 }
 
 static void board_sample(uint32_t now)
@@ -94,7 +129,8 @@ static void power_off(bool manual)
     spi_link_release();
     GPIOC->BSRR=BAT_EN<<16;
     __disable_irq();
-    GPIOA->BSRR=(LED_REC|LED_PWR)<<16;
+    GPIOA->BSRR=LED_REC<<16;
+    green_write(0);
     // Storage has closed. SysTick is now free, even if eMMC never mounted.
     // Never delay a protective shutdown for the acknowledgement.
     if (manual && power_can_write() && !bean_power.low) {
@@ -120,7 +156,7 @@ static void watchdog_start(void)
                            (bean_health.reset_flags & RCC_CSR_BORRSTF)!=0)) {
         // Three failed starts. Do not repeatedly power-cycle storage or radio.
         fault=6;
-        GPIOA->BSRR=PWR_HOLD<<16;
+        GPIOA->BSRR=(LED_PWR|PWR_HOLD)<<16;
         __DSB();
         for (;;) __WFI();
     }
@@ -136,8 +172,9 @@ static void watchdog_start(void)
 static void stop(uint32_t code)
 {
     fault=restart_log.cause=code;
-    GPIOA->BSRR=(LED_REC|LED_PWR)<<16;
     __disable_irq();
+    GPIOA->BSRR=LED_REC<<16;
+    green_write(0);
     for (;;) __WFI();
 }
 

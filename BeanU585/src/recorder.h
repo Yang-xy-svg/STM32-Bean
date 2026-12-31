@@ -6,6 +6,8 @@ extern bool recording_paused;
 bool recorder_key(bool pressed);
 bool recorder_pair_light(uint32_t frame, bool normal);
 void recorder_pair_clear(void);
+enum { GREEN_PWM_TICKS=4096 };
+unsigned recorder_green_duty(uint32_t frame, bool steady);
 extern volatile unsigned sd_mounted, sd_error, recording, record_toggle, recorded_samples;
 bool recorder_mount(void);
 void recorder_overrun(uint32_t dropped);

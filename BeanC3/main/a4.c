@@ -37,7 +37,7 @@ bool a4_valid_name(const uint8_t *p,size_t n)
 
 size_t a4_advertised_len(const uint8_t *p,size_t n)
 {
-    if (n<=22) return n; // 31 minus flags (3), UUID (4), name header (2)
+    if (n<=22) return n; // Preserve the previous UTF-8 name limit in scan responses.
     size_t i=22;
     while (i && (p[i]&0xc0)==0x80) --i;
     return i;
@@ -70,6 +70,24 @@ void a4_reply(A4 *s,uint8_t op,const void *data,size_t n,bool end)
 static void code(A4 *s,uint8_t op,uint8_t value)
 {
     a4_reply(s,op,&value,1,false);
+}
+
+static bool capacity(uint8_t *buf,uint8_t out[8])
+{
+    const uint8_t op=0x2e;
+    if (bridge_a4(&op,1,buf)!=9 || buf[0]) return false;
+    be32(out,get32(buf+1));
+    be32(out+4,get32(buf+5));
+    return true;
+}
+
+void a4_reply_sent(A4 *s)
+{
+    s->sent=s->used=0;
+    if (s->capacity_pending) {
+        s->capacity_pending=false;
+        a4_reply(s,0x2e,s->next_capacity,8,true);
+    }
 }
 
 // The A4 root is virtual. Never expose other TF directories or .tmp files.
@@ -116,24 +134,27 @@ size_t a4_fetch(A4 *s,const char *name,uint32_t offset)
 
 static bool start_file(A4 *s,const char *name,uint8_t op,uint32_t offset)
 {
+    bool ble=op==7 || op==8;
     s->prepared=false;
     s->block[0]=1;
     size_t n=a4_fetch(s,name,0);
     if (!n) {
-        if (op!=7) a4_stop_tcp();
+        if (!ble) a4_stop_tcp();
         if (s->block[0]==6) a4_reply(s,0x0b,NULL,0,false);
         else code(s,op,s->block[0]==2 ? 2:1);
         return true;
     }
     uint32_t total=get32(s->block+7);
     if (offset>=total) {
-        if (op!=7) a4_stop_tcp();
+        // Agntora discards stale checkpoints only on the explicit 08/01 reply.
+        if (op==8) { code(s,op,1); return true; }
+        if (!ble) a4_stop_tcp();
         return false;
     }
     strcpy(s->file,name);
     s->total=total;
     s->offset=offset;
-    if (op==7) {
+    if (ble) {
         s->prepared=true;
         uint8_t size[4];
         be32(size,total);
@@ -147,6 +168,7 @@ static bool start_file(A4 *s,const char *name,uint8_t op,uint32_t offset)
 static void cancel(A4 *s)
 {
     if (s->wifi) a4_stop_tcp();
+    s->capacity_pending=false;
     s->prepared=s->listing=s->sending=s->wifi=s->ending=false;
     s->sent=s->used=0;
 }
@@ -156,11 +178,15 @@ bool a4_write(A4 *s,const uint8_t *p,size_t n)
     if (s->disconnect || s->sync_preempted || n<5 || memcmp(p,"\xff\x55\xaa",3)) return false;
     size_t len=p[3];
     uint8_t op=p[4];
-    // V1.5 rows 7 and 11 include these two noncanonical requests.
-    if (n==6 && !memcmp(p+3,"\x02\x00\x08",3)) { op=8; len=0; }
+    // Android's native transfer sends the workbook START with or without a final zero.
+    if ((n==6 || (n==7 && !p[6])) && !memcmp(p+3,"\x02\x00\x08",3)) { op=8; len=0; }
     else if (n==6 && !memcmp(p+3,"\x00\x05\x00",3)) len=0;
     else if (n!=5+len) return false;
     p+=5;
+#ifdef CONFIG_BEAN_BLE_TEST
+    // Never start Wi-Fi or disclose session credentials on an open link.
+    if (op==0xe0 || op==0x21 || op==0x43 || op==0x46) return false;
+#endif
     if (op==0xe0 && len==1) return a4_sync_command(s,p[0]);
     if (s->sync.phase!=SYNC_OFF) {
         if (!len && op==0x23) return a4_sync_command(s,0);
@@ -190,10 +216,21 @@ bool a4_write(A4 *s,const uint8_t *p,size_t n)
         else a4_reply(s,op,NULL,0,false);
         return true;
     }
+    // A second GATT write can arrive before the first notification drains.
+    // Only queue a real capacity reply behind a complete battery response.
+    if (!len && op==0x2e && s->used==12 && !s->sending && !s->listing &&
+        !s->wifi && !s->capacity_pending &&
+        !memcmp(s->bytes,"\xff\x55\xaa\x02\x01",5)) {
+        s->capacity_pending=capacity(buf,s->next_capacity);
+        return s->capacity_pending;
+    }
     if (s->used || s->sending || s->listing) return false;
     char name[32];
-    size_t suffix=op==0x46 ? 4:0;
-    bool path_op=op==7 || op==0x12 || op==0x43 || op==0x46;
+    // With a path, 08 prepares BLE resume. Empty 08 starts the prepared transfer.
+    bool resume=op==8 && len!=0;
+    size_t suffix=(op==0x46 || resume) ? 4:0;
+    bool path_op=op==7 || resume || op==0x12 || op==0x43 || op==0x46;
+    if (resume) s->prepared=false;
     if (path_op && (len<suffix || !path_name(p,len-suffix,name))) return false;
     if ((op==8 && !len && s->prepared) || (op==0x21 && !len) || op==0x43 || op==0x46) {
         uint8_t admission=0x0b;
@@ -206,11 +243,20 @@ bool a4_write(A4 *s,const uint8_t *p,size_t n)
     }
     if (path_op) {
         if ((op==0x43 || op==0x46) && !a4_tcp_ready()) return false;
+        if (resume) return start_file(s,name,op,from_be(p+len-4));
         if (op!=0x12) return start_file(s,name,op,suffix ? get32(p+len-4):0);
         memcpy(req+1,name,strlen(name));
         if (bridge_a4(req,strlen(name)+1,buf)!=1 || buf[0]) return false;
         if (!strcmp(name,s->file)) s->prepared=false;
         a4_reply(s,op,NULL,0,false);
+        return true;
+    }
+    if (op==BEAN_VAD) {
+        if (!valid_vad_request(p,len)) return false;
+        memcpy(req+1,p,len);
+        if (bridge_a4(req,len+1,buf)!=3 || buf[0] || !valid_vad(buf[1],buf[2])) return false;
+        const uint8_t reply[]={'B','V',BEAN_VAD_VERSION,buf[1],buf[2]};
+        a4_reply(s,op,reply,sizeof reply,false);
         return true;
     }
     if (op==0xf6) {
@@ -249,18 +295,18 @@ bool a4_write(A4 *s,const uint8_t *p,size_t n)
         s->prepared=false;
         s->sending=true;
         break;
-    case 0x17:
-        a4_reply(s,op,"Bean-A4-0.5",11,true);
+    case 0x17: {
+        static const char version[]="Bean-A4-0.5.3";
+        a4_reply(s,op,version,sizeof version-1,true);
         break;
+    }
     case 0x21: {
-        uint8_t ok=a4_ap(true);
+        uint8_t ok=s->agntora ? a4_agntora_ap():a4_ap(true);
         a4_reply(s,op,&ok,1,true);
         break;
     }
     case 0x2e:
-        if (bridge_a4(req,1,buf)!=9 || buf[0]) return false;
-        be32(req,get32(buf+1));
-        be32(req+4,get32(buf+5));
+        if (!capacity(buf,req)) return false;
         a4_reply(s,op,req,8,true);
         break;
     case 0x1a:
@@ -288,8 +334,7 @@ bool a4_write(A4 *s,const uint8_t *p,size_t n)
 int a4_input(A4 *s,A4Input *in,const uint8_t *p,size_t n,int64_t now)
 {
     if (now-in->time_us>1500000) { in->len=0; in->optional_zero=false; }
-    // 00 05 is already a valid frame. Accept the workbook's optional final
-    // zero as its own ATT write without starting a second listing.
+    // LIST and START may each have one optional trailing zero in its own ATT write.
     if (in->optional_zero) {
         in->optional_zero=false;
         if (n==1 && !p[0]) return 0;
@@ -305,7 +350,8 @@ int a4_input(A4 *s,A4Input *in,const uint8_t *p,size_t n,int64_t now)
         if (total>=expected || (total==6 && !memcmp(in->data+3,"\x02\x00\x08",3)))
         {
             if (!a4_write(s,in->data,total)) return -1;
-            in->optional_zero=(total==5 && in->data[4]==5);
+            in->optional_zero=(total==5 && in->data[4]==5) ||
+                              (total==6 && !memcmp(in->data+3,"\x02\x00\x08",3));
             in->time_us=now;
             return 1;
         }

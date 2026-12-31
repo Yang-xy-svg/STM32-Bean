@@ -1,3 +1,12 @@
+# 录音豆 R5.3 主控 · 0.5.3 声控调节版
+
+用 Keil 打开 [BeanU585 工程](BeanU585/BeanU585.uvprojx)。[配套 C3](https://github.com/Yang-xy-svg/Bean-ESP32-C3/tree/bean-v0.5.3) 和 [AudioAPP](https://github.com/Yang-xy-svg/AudioAPP/tree/bean-v0.5.3) 使用同一标签。仓库保留双芯片联调所需的 BeanC3 和 Common。
+
+- 本版允许手机通过 [F7 指令](A4-INTEGRATION.md) 读取或同时调整 30～100 dB 的触发阈值和 1～30 秒的人声检测窗口。录音或暂停时只读，主控重启后恢复 75 dB 和 5 秒。
+- 自有 App 已在录音豆上列出和下载录音。甲方 App 查询协议偶有写入失败，大目录可能提示清单结束帧不完整。此历史版不含 0.5.4 的批量清单优化。
+
+---
+
 # STM32-Bean · 录音豆 R5.3
 
 ## STM32 主控正式版 · stm32-v0.5.2
@@ -13,7 +22,9 @@
 
 从上一版升级只需通过 DAP-Link 的 SWD 更新 STM32。无需重烧 ESP32-C3、更新 App 或重新格式化已挂载的 eMMC。
 
-ESP32-C3 固件和共享协议沿用 [v0.5](https://github.com/Yang-xy-svg/STM32-Bean/tree/v0.5)。[测试前版本](https://github.com/Yang-xy-svg/STM32-Bean/tree/r53-before-tests) 仍可查阅。
+当前工程在 [v0.5 正式版](https://github.com/Yang-xy-svg/STM32-Bean/tree/v0.5) 上适配甲方 Agntora Pro 1.0.15。**R5.3 主控为 stm32-v0.5.2，ESP32-C3 升至 Bean-A4-0.5.2**。见 [甲方 App 联调与验证范围](BeanC3/R53-0.5.2.md)。C3 更新尚未做手机与实板验收。
+
+[r53-before-tests](https://github.com/Yang-xy-svg/STM32-Bean/tree/r53-before-tests) 保留了多轮测试前的原版代码，切勿将该版本与 v0.5 系列混用。
 
 | 目录 | 用途 |
 |---|---|

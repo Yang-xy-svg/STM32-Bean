@@ -37,6 +37,53 @@ static void check_green_light(void)
     puts("PASS: one startup pulse, wraparound, green passkey priority and idle off");
 }
 
+static void check_charge_light(void)
+{
+    uint8_t code[4],out[VALUE_MAX];
+    for (unsigned i=0;i<40;i++) {
+        power_inputs(i,true,3); // input present, charger idle
+        assert(!recorder_green_duty(i,false));
+    }
+    for (unsigned i=40;i<64;i++) {
+        power_inputs(i,true,1);
+        assert(!recorder_green_duty(i,false)); // still debouncing
+    }
+    power_inputs(64,true,1);
+    unsigned dim=recorder_green_duty(64,false);
+    assert(dim>0 && dim<GREEN_PWM_TICKS/100);
+    unsigned last=dim;
+    for (unsigned i=1;i<=128;i++) {
+        unsigned duty=recorder_green_duty(64+i,false);
+        assert(duty>=dim && duty<GREEN_PWM_TICKS);
+        assert(i<=64 ? duty>=last : duty<=last);
+        if (i==64) assert(duty>GREEN_PWM_TICKS*3/4);
+        assert(duty==recorder_green_duty(64+i,false)); // repeated SPI polls
+        last=duty;
+    }
+    assert(last==dim && recorder_green_duty(193,true)==GREEN_PWM_TICKS);
+    assert(recorder_green_duty(194,false)==dim);
+    put32(code,123456);
+    assert(recorder_request(BEAN_PAIR,code,sizeof code,out)==1 && !out[0]);
+    assert(!recorder_green_duty(200,false));
+    assert(recorder_green_duty(225,false)==GREEN_PWM_TICKS);
+    assert(!recorder_green_duty(232,false)); // inter-digit gap stays dark
+    assert(recorder_green_duty(1600,false)==dim); // timeout resumes fading
+    power_inputs(1601,true,3);
+    assert(!recorder_green_duty(1601,false)); // end of charge
+    for (unsigned i=1602;i<=1626;i++) power_inputs(i,true,1);
+    assert(recorder_green_duty(1626,false)==dim);
+    power_inputs(1627,true,2);
+    assert(!recorder_green_duty(1627,false)); // fault
+    for (unsigned i=1628;i<=1652;i++) power_inputs(i,true,1);
+    assert(recorder_green_duty(UINT32_MAX-63u,false)==dim);
+    assert(recorder_green_duty(0,false)>GREEN_PWM_TICKS*3/4);
+    power_inputs(1653,false,1);
+    assert(!recorder_green_duty(1,false)); // unplug even with stale STAT
+    power_init();
+    power_voltage(3800);
+    puts("PASS: charge-only breathing, fade cycle, pairing override, wrap, fault and unplug");
+}
+
 static void check_idle_path(void)
 {
     int16_t reference[SAMPLES];
@@ -344,6 +391,42 @@ static void assert_no_captures(void)
     assert(f_closedir(&dir)==FR_OK);
 }
 
+static void check_adjustable_window(void)
+{
+    test_disk_format(0);
+    assert(recorder_mount());
+    uint8_t set[]={BEAN_VAD,'B','V',1,65,1}, out[VALUE_MAX];
+    Gate g={0};
+    unsigned lost=voice_discarded;
+    assert(recorder_request(BEAN_A4,set,sizeof set,out)==3 && !out[0]);
+    assert(THRESHOLD_DB==65 && voice_window_seconds==1);
+    recorder_frame(audio,65,tick(&g,65,false),false);
+    assert(!recording);
+    for (int i=1;i<=50;i++) {
+        recorder_frame(audio,66,tick(&g,66,false),false);
+        assert(recording==(i<50));
+    }
+    assert(voice_discarded==lost+1 && recorded_samples==16000);
+    assert_no_captures();
+    set[5]=8;
+    assert(recorder_request(BEAN_A4,set,sizeof set,out)==3 && !out[0]);
+    recorder_frame(audio,60,tick(&g,60,false),false);
+    for (int i=1;i<=400;i++) {
+        float db=i==1 ? 70 : 60;
+        recorder_frame(audio,db,tick(&g,db,i==400),i==400);
+        assert(recording);
+    }
+    for (int i=1;i<=250;i++) {
+        recorder_frame(audio,70,tick(&g,70,false),false);
+        assert(recording==(i<250));
+    }
+    char path[64];
+    only_wav(path,13*16000);
+    set[4]=75; set[5]=5;
+    assert(recorder_request(BEAN_A4,set,sizeof set,out)==3 && !out[0]);
+    puts("PASS: 65 dB crossing, 1 s discard, 8 s final-frame speech, 5 s stop");
+}
+
 static void check_voice_files(int exfat)
 {
     test_disk_format(exfat);
@@ -451,6 +534,99 @@ static void check_key_takeover(void)
     for (int i=0;i<248;i++) key_tick(false,false);
     assert(!recording && !sd_error);
     puts("PASS: power-on key, takeover across deadline, exact WAV continuity, manual stop, immediate rearm and bounce");
+}
+
+static void check_dock_recording(int exfat)
+{
+    char path[64];
+    uint8_t out[VALUE_MAX], poll[]={0x30,0xa4,0};
+    uint8_t start=0x1b,resume=0x1f,stop=0x1d;
+    unsigned lost=voice_discarded;
+    power_init();
+    power_voltage(3800);
+    test_disk_format(exfat);
+    assert(recorder_mount() && detector_init());
+    key_tick(false,false);
+    key_tick(false,true);
+    assert(recording && status.active);
+    for (unsigned i=0;i<5;i++) {
+        power_inputs(i,true,1);
+        key_tick(false,true);
+        assert(recording==(i<4)); // stable VBUS, not the later STAT confirmation
+    }
+    assert(voice_discarded==lost+1 && !bean_power.charge);
+    assert_no_captures();
+    for (unsigned i=5;i<310;i++) {
+        power_inputs(i,true,1);
+        key_tick(false,i%3!=0);
+        assert(!status.active && vad_raw==-1 && vad_result==-1 && !recording);
+        assert((level_db>THRESHOLD_DB)==(i%3!=0));
+    }
+    assert(bean_power.charge==1);
+    recorder_frame(audio,95,true,true); // stale gate cannot open a file
+    assert(!recording);
+    assert_no_captures();
+
+    // Record manually through end-of-charge. Even loud input stays manual.
+    for (int i=0;i<6;i++) key_tick(i<3,true);
+    assert(recording && recorded_samples==320 && recorder_green_duty(310,false)>0);
+    for (unsigned i=310;i<610;i++) {
+        power_inputs(i,true,3);
+        key_tick(false,false);
+    }
+    assert(recording && recorded_samples==301*320 && !recorder_green_duty(610,false));
+    for (int i=0;i<6;i++) key_tick(i<3,true);
+    assert(!recording && !sd_error);
+    only_wav(path,306*320);
+    key_tick(false,false);
+    key_tick(false,true);
+    assert(!recording && vad_result==-1); // still plugged in, not charging
+
+    test_disk_format(exfat);
+    assert(recorder_mount());
+    assert(recorder_request(BEAN_A4,&start,1,out)==1 && !out[0]);
+    key_tick(false,true);
+    pause_recording();
+    for (unsigned i=610;i<640;i++) power_inputs(i,true,1);
+    key_tick(false,true);
+    assert(recording_paused && recorded_samples==320 && bean_power.charge==1);
+    assert(recorder_request(BEAN_A4,&resume,1,out)==1 && !out[0]);
+    for (unsigned i=640;i<645;i++) {
+        power_inputs(i,false,3);
+        key_tick(false,true);
+    }
+    assert(recording && !bean_power.docked && !status.active);
+    assert(recorder_request(BEAN_A4,&stop,1,out)==1 && !out[0]);
+    only_wav(path,6*320);
+    key_tick(false,true);
+    assert(!recording); // sustained noise on unplug cannot retrigger
+    key_tick(false,false);
+    key_tick(false,true);
+    assert(recording && status.active);
+    assert(control("REC_ON")); // App takeover survives a new insertion
+    for (unsigned i=645;i<650;i++) {
+        power_inputs(i,true,1);
+        key_tick(false,true);
+    }
+    assert(recording && recorded_samples==6*320 && control("REC_OFF"));
+
+    // Confirmed speech closes once at insertion and notifies the App.
+    for (unsigned i=650;i<655;i++) power_inputs(i,false,3);
+    test_disk_format(exfat);
+    assert(recorder_mount() && recorder_request(BEAN_A4,poll,3,out)>=3);
+    recorder_frame(audio,90,true,true);
+    for (unsigned i=655;i<660;i++) {
+        power_inputs(i,true,3);
+        recorder_frame(audio,90,true,true);
+    }
+    assert(!recording && !sd_error && voice_discarded==lost+1);
+    assert(recorder_request(BEAN_A4,poll,1,out)==3 && out[1]==0x1b);
+    assert(recorder_request(BEAN_A4,poll,1,out)>11 && out[1]==0x1d && !out[2]);
+    only_wav(path,5*320);
+    power_init();
+    power_voltage(3800);
+    printf("PASS: %s dock disables voice only, manual/App, full, unplug, takeover and auto close\n",
+           exfat ? "exFAT":"FAT32");
 }
 
 static void check_pause_cut(int exfat)
@@ -1068,6 +1244,7 @@ int main(int argc, char **argv)
     power_init();
     power_voltage(3800);
     check_green_light();
+    check_charge_light();
     check_provisioning();
     check_recovery(0);
     check_recovery(1);
@@ -1142,9 +1319,12 @@ int main(int argc, char **argv)
     assert_no_captures();
     puts("PASS: 6 s sustained chord, one rejection at 5 s, no WAV or TMP after remount");
     check_auto_timeouts();
+    check_adjustable_window();
     check_key_takeover();
     check_voice_files(0);
     check_voice_files(1);
+    check_dock_recording(0);
+    check_dock_recording(1);
     assert(detector_init());
     memset(audio,0,sizeof audio);
     for (int i=0;i<260;i++) process_frame(audio);

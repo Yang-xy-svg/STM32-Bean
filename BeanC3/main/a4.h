@@ -14,16 +14,18 @@ typedef struct {
     size_t sent, used;
 } A4Sync;
 
-// All state belongs to one authenticated connection on the NimBLE host thread.
+// All state belongs to one connection on the NimBLE host thread.
 typedef struct {
     uint8_t bytes[VALUE_MAX], block[VALUE_MAX];
     size_t used, sent;
     char file[32];
-    bool list_first, disconnect, bound;
+    bool list_first, disconnect, bound, agntora;
     uint32_t total, offset;
     bool prepared, sending, listing, wifi, ending;
     uint8_t state;
     bool known, sync_preempted;
+    bool capacity_pending;
+    uint8_t next_capacity[8];
     A4Sync sync;
 } A4;
 
@@ -39,6 +41,7 @@ typedef struct {
 int a4_input(A4 *s,A4Input *in,const uint8_t *p,size_t n,int64_t now);
 
 bool a4_write(A4 *s, const uint8_t *p, size_t n);
+void a4_reply_sent(A4 *s);
 void a4_step(A4 *s);
 void a4_poll(A4 *s);
 enum { A4_NAME_BYTES=64 };
@@ -46,6 +49,7 @@ bool a4_valid_name(const uint8_t *p,size_t n);
 size_t a4_advertised_len(const uint8_t *p,size_t n);
 bool a4_set_name(const uint8_t *p,size_t n);
 bool a4_ap(bool enable);
+bool a4_agntora_ap(void);
 bool a4_ap_active(void);
 bool a4_tcp_ready(void);
 int a4_send_tcp(const uint8_t *p,size_t n);

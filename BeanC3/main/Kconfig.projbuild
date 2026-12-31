@@ -1,4 +1,14 @@
 menu "A4 integration"
+    config BEAN_BLE_TEST
+        bool "R5.3 unpaired BLE integration build (test devices only)"
+        default n
+        help
+            Unauthenticated BLE recording and file operations. Use only
+            with test recordings. Wi-Fi and dock sync are disabled.
+    config BEAN_LEGACY_FFF0
+        bool "Also expose the original AudioAPP FFF0 service"
+        depends on !BEAN_BLE_TEST
+        default n
     config BEAN_A4_PASTE_KEYS
         bool "Use SW1 for A4 45 gestures while A4 polling is active"
         default n
@@ -7,6 +17,7 @@ menu "A4 integration"
             local record toggles. The 5 s power-off hold remains available.
     config BEAN_A4_WIFI
         bool "Allow A4 Wi-Fi transfer after confirming credentials and TCP format"
+        depends on !BEAN_BLE_TEST
         default n
     config BEAN_A4_PORT
         int "A4 TCP server port (0 disables)"

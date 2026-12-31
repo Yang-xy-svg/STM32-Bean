@@ -9,6 +9,16 @@ enum {
     HEADER_SIZE = 6, OVERHEAD = 10, PACKET_MAX = VALUE_MAX + OVERHEAD
 };
 
+// Bean-only A4 extension. GET = "BV" + version, SET appends dB and seconds.
+enum { BEAN_VAD = 0xf7, BEAN_VAD_VERSION = 1 };
+static inline bool valid_vad(unsigned db, unsigned seconds) {
+    return db >= 30 && db <= 100 && seconds >= 1 && seconds <= 30;
+}
+static inline bool valid_vad_request(const uint8_t *p, size_t n) {
+    return (n == 3 || n == 5) && p[0] == 'B' && p[1] == 'V' &&
+           p[2] == BEAN_VAD_VERSION && (n == 3 || valid_vad(p[3],p[4]));
+}
+
 typedef struct {
     uint8_t raw[PACKET_MAX];
     size_t used;
