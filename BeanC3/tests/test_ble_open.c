@@ -11,12 +11,15 @@
 
 extern void check_transport(void);
 extern void test_disk_format(int exfat);
+extern void test_disk_remove(void);
 
 int main(void)
 {
     power_init();
     power_voltage(3800);
     check_transport();
+    test_disk_remove();
+    assert(!recorder_mount()); // restore the missing-media fixture
     A4 a={.agntora=true};
     A4Input in={0};
     const uint8_t battery[]={0xff,0x55,0xaa,0,1};
@@ -47,6 +50,9 @@ int main(void)
     a4_reply_sent(&a);
     assert(a4_input(&a,&in,set,6,4000)==0);
     assert(a4_input(&a,&in,set+6,4,5000)==1 && a.used==10 && !memcmp(a.bytes,set,10));
+    a4_reply_sent(&a);
+    assert(recorder_shutdown() && recorder_mount());
+    assert(a4_write(&a,get,sizeof get) && a.used==10 && !memcmp(a.bytes,set,10));
     a4_reply_sent(&a);
     set[8]=101;
     assert(!a4_write(&a,set,sizeof set));

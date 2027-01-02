@@ -8,7 +8,7 @@
 #include <string.h>
 
 #define DMA_CH GPDMA1_Channel0
-volatile uint32_t power_led_enabled; // Optional steady green in Watch, off by default.
+volatile uint32_t power_led_enabled=1; // Watch: 0 disables the steady power indication.
 volatile unsigned battery_mv, battery_adc_errors, vdda_mv, vbus_present, charge_stat;
 static volatile unsigned produced;
 volatile uint32_t led_enabled = 1; // Set to 0 in Watch for current measurements.

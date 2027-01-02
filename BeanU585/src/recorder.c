@@ -2,6 +2,12 @@
 #include "detector.h"
 #include "power.h"
 #include "ff.h"
+#ifdef _MSC_VER
+// FatFs supplies Windows macros that conflict with UCRT math.h.
+#undef isinf
+#undef isnan
+#endif
+#include "dialogue.h"
 #include "diskio.h"
 #include "ima.h"
 #include "decimate.h"
@@ -20,25 +26,29 @@ static FATFS volume;
 static FIL file;
 static Ima ima;
 static Decimator decimator;
+_Static_assert(IMA_RATE==16000 && SAMPLES==3*DIALOGUE_FRAME && FRAME_MS==20,
+               "Review dialogue filter and timing for new sample rate");
+static Dialogue dialogue;
+static float file_pcm[DIALOGUE_FRAME];
 static PairDisplay display;
 
 bool recorder_pair_light(uint32_t frame,bool normal)
 {
-    // One green pulse through startup and the first 600 ms of sampling.
-    // Latch completion so a wrap of the DMA frame counter cannot relight it.
-    static bool boot_done;
-    if (frame>=30 || display.active) boot_done=true;
-    return pair_led(&display,frame,normal || !boot_done);
+    return pair_led(&display,frame,normal);
 }
 
 unsigned recorder_green_duty(uint32_t frame,bool steady)
 {
     static uint32_t start;
     static bool breathing;
+    // Pairing (including dark gaps) overrides charging, which in turn
+    // overrides the steady power light. Fault shutdown never leaves PWM on.
+    if (power_should_stop()) {
+        breathing=false;
+        return 0;
+    }
     bool on=recorder_pair_light(frame,steady);
-    // Keep even the dark intervals between pairing digits free of PWM.
-    // power_inputs clears charge on unplug or any non-charging STAT code.
-    if (on || display.active || bean_power.charge!=1) {
+    if (display.active || bean_power.charge!=1) {
         breathing=false;
         return on ? GREEN_PWM_TICKS : 0;
     }
@@ -191,8 +201,10 @@ bool recorder_key(bool pressed)
     } else if (held>=3) record_toggle=1;
     return false;
 }
-unsigned threshold_db=75;
-unsigned voice_window_seconds=5;
+enum { DEFAULT_DB=75, DEFAULT_WINDOW=5 };
+unsigned threshold_db=DEFAULT_DB;
+unsigned voice_window_seconds=DEFAULT_WINDOW;
+static uint32_t vad_sequence;
 volatile unsigned sd_mounted, sd_error, recording, record_toggle, recorded_samples;
 
 static bool check(FRESULT r)
@@ -209,6 +221,89 @@ static bool check(FRESULT r)
     retry_needed=(r==FR_DISK_ERR || r==FR_NOT_READY || r==FR_TIMEOUT ||
                   r==FR_INVALID_OBJECT || r==FR_INT_ERR);
     return false;
+}
+
+// Only touch the inactive slot. BVS1 | sequence | dB | seconds | 00 00 | CRC32.
+// FAT32/exFAT volumes also hold audio, so keep settings outside WAV/TMP scans.
+static const char *vad_path(unsigned slot)
+{
+    return slot ? PREFIX "VAD1.BIN" : PREFIX "VAD0.BIN";
+}
+
+static FRESULT restore_vad(void)
+{
+    unsigned db=DEFAULT_DB,seconds=DEFAULT_WINDOW;
+    uint32_t latest=0;
+    bool found=false;
+    for (unsigned slot=0;slot<2;slot++) {
+        FIL f;
+        FRESULT r=f_open(&f,vad_path(slot),FA_READ);
+        if (r==FR_NO_FILE) continue;
+        if (r!=FR_OK) return r;
+        uint8_t b[16];
+        UINT got=0;
+        if (f_size(&f)==sizeof b) r=f_read(&f,b,sizeof b,&got);
+        FRESULT closed=f_close(&f);
+        if (r!=FR_OK) return r;
+        if (closed!=FR_OK) return closed;
+        if (got!=sizeof b || memcmp(b,"BVS1",4) || (get32(b+4)&1u)!=slot ||
+            !valid_vad(b[8],b[9]) || bean_crc(b,12)!=get32(b+12)) continue;
+        uint32_t seq=get32(b+4);
+        if (!found || (int32_t)(seq-latest)>0) {
+            latest=seq;
+            db=b[8];
+            seconds=b[9];
+            found=true;
+        }
+    }
+    vad_sequence=latest;
+    threshold_db=db;
+    voice_window_seconds=seconds;
+    return FR_OK;
+}
+
+static FRESULT write_vad(uint32_t seq,unsigned db,unsigned seconds)
+{
+    uint8_t b[16]={'B','V','S','1'};
+    put32(b+4,seq);
+    b[8]=(uint8_t)db;
+    b[9]=(uint8_t)seconds;
+    uint32_t crc=bean_crc(b,12);
+    // Stage an invalid record. A failed first sync cannot promote it.
+    put32(b+12,~crc);
+    FIL f;
+    FRESULT r=f_open(&f,vad_path(seq&1u),FA_OPEN_ALWAYS|FA_READ|FA_WRITE);
+    if (r!=FR_OK) return r;
+    UINT n=0;
+    if (f_size(&f)) {
+        uint8_t magic[4];
+        r=f_read(&f,magic,sizeof magic,&n);
+        if (r==FR_OK && (n!=sizeof magic || memcmp(magic,b,4) || f_size(&f)>sizeof b))
+            r=FR_EXIST; // never replace unrelated content
+        if (r==FR_OK) r=f_lseek(&f,0);
+    }
+    if (r==FR_OK) r=f_write(&f,b,sizeof b,&n);
+    if (r==FR_OK && n!=sizeof b) r=FR_DENIED;
+    if (r==FR_OK) r=f_sync(&f);
+    if (r==FR_OK) r=f_lseek(&f,12);
+    put32(b+12,crc);
+    if (r==FR_OK) r=f_write(&f,b+12,4,&n);
+    if (r==FR_OK && n!=4) r=FR_DENIED;
+    // FatFs f_close synchronizes the final CRC before returning success.
+    FRESULT closed=f_close(&f);
+    return r==FR_OK ? closed:r;
+}
+
+static bool set_vad(unsigned db,unsigned seconds)
+{
+    if (!valid_vad(db,seconds) || recording || recording_paused ||
+        !sd_mounted || storage_scan || !power_can_write()) return false;
+    if (db==threshold_db && seconds==voice_window_seconds) return true;
+    if (!check(write_vad(vad_sequence+1u,db,seconds))) return false;
+    ++vad_sequence;
+    threshold_db=db;
+    voice_window_seconds=seconds;
+    return true;
 }
 
 /* Recover only names and RIFF format written by this firmware. Never replace a
@@ -324,6 +419,7 @@ bool recorder_mount(void)
     }
     FRESULT closed=f_closedir(&dir);
     if (!check(r) || !check(closed)) return false;
+    if (!check(restore_vad())) return false;
     time_restore(&rtc);
     time_from_name(&rtc,latest);
     backoff=0;
@@ -492,7 +588,10 @@ static bool begin_segment(bool automatic,bool continued)
         break;
     }
     memset(&ima,0,sizeof ima);
-    if (!continued) decimator.primed=false;
+    if (!continued) {
+        decimator.primed=false;
+        dialogue_reset(&dialogue);
+    }
     sd_error=0;
     recorded_samples=samples=bytes=0;
     uint8_t header[IMA_HEADER];
@@ -594,8 +693,11 @@ void recorder_frame(const int32_t *words, float level, bool active, bool speech)
         if (!finish() || !begin_segment(automatic,true)) return;
         ++recording_segments;
     }
-    for (unsigned i=0;i<SAMPLES;i+=3) {
-        ima_push(&ima,decimate3(&decimator,words+i));
+    for (unsigned i=0;i<DIALOGUE_FRAME;i++)
+        file_pcm[i]=decimate3(&decimator,words+3*i);
+    dialogue_process(&dialogue,file_pcm);
+    for (unsigned i=0;i<DIALOGUE_FRAME;i++) {
+        ima_push(&ima,dialogue_sample(file_pcm[i]));
         ++samples;
         if (ima.used==IMA_SAMPLES && !flush_block()) return;
     }
@@ -640,10 +742,10 @@ static bool control(const uint8_t *data, size_t n)
     if (!strcmp(cmd,"REC_OFF")) return finish();
     if (!strncmp(cmd,"TIME:",5)) {
         return time_set(&rtc,(uint32_t)strtoul(cmd+5,NULL,10));
-    } else if (!strncmp(cmd,"VAD_DB:",7)) {
-        threshold_db=(unsigned)strtoul(cmd+7,NULL,10);
-    } else return false;
-    return true;
+    }
+    if (!strncmp(cmd,"VAD_DB:",7))
+        return set_vad((unsigned)strtoul(cmd+7,NULL,10),voice_window_seconds);
+    return false;
 }
 
 static size_t status_json(uint8_t *out)
@@ -828,11 +930,7 @@ static size_t a4_request(const uint8_t *p, size_t n, uint8_t *out)
     if (!n || n>REQUEST_MAX) return 1;
     if (p[0]==BEAN_VAD) {
         if (!valid_vad_request(p+1,n-1)) return 1;
-        if (n==6) {
-            if (recording || recording_paused) return 1;
-            threshold_db=p[4];
-            voice_window_seconds=p[5];
-        }
+        if (n==6 && !set_vad(p[4],p[5])) return 1;
         out[0]=0;
         out[1]=(uint8_t)threshold_db;
         out[2]=(uint8_t)voice_window_seconds;

@@ -1,13 +1,24 @@
-# 录音豆 R5.3 主控 · 0.5.3 声控调节版
+# 录音豆 R5.3 · 绿灯常亮与声控设置保存版
 
-用 Keil 打开 [BeanU585 工程](BeanU585/BeanU585.uvprojx)。[配套 C3](https://github.com/Yang-xy-svg/Bean-ESP32-C3/tree/bean-v0.5.3) 和 [AudioAPP](https://github.com/Yang-xy-svg/AudioAPP/tree/bean-v0.5.3) 使用同一标签。仓库保留双芯片联调所需的 BeanC3 和 Common。
+本分支归档 STM32U585RIT6 主控源码，基于 [bean-v0.5.3 · 8555dfe](https://github.com/Yang-xy-svg/STM32-Bean/tree/8555dfe74da7511084276587318f87b02a61af04)，包含远处人声增强 V2。适用于板载 eMMC 的 R5.3 正式板。
 
-- 本版允许手机通过 [F7 指令](A4-INTEGRATION.md) 读取或同时调整 30～100 dB 的触发阈值和 1～30 秒的人声检测窗口。录音或暂停时只读，主控重启后恢复 75 dB 和 5 秒。
-- 自有 App 已在录音豆上列出和下载录音。甲方 App 查询协议偶有写入失败，大目录可能提示清单结束帧不完整。此历史版不含 0.5.4 的批量清单优化。
+- **指示灯**　正常运行时绿灯常亮，充电时呼吸，配对时优先显示验证码。录音时红灯亮，暂停或停止时灭。常亮会增加耗电。
+- **掉电保存**　在 App 中应用分贝阈值和人声确认窗口后，主控交替写入两份带 CRC32 校验的配置，重启时加载最近一次有效设置。旧固件中未保存的自定义值需重新应用一次，首次默认 75 dB 和 5 秒。
+- **录音**　保留 24 位输入精度进行抽取滤波，在编码前增加人声频段增强、动态增益和限幅。录音仍为 16 kHz 单声道 IMA ADPCM WAV。分贝和人声检测继续使用增强前的数据。
+
+## 使用与验证
+
+用 Keil 打开 [BeanU585 工程](BeanU585/BeanU585.uvprojx)，保留同级 Common 目录。使用 Arm Compiler 6.21 编译，按 [主控说明](BeanU585/README.md) 通过 DAP-Link 和 SWD 下载。无需格式化 eMMC。
+
+沿用 [F7 版本 01](A4-INTEGRATION.md)，范围为 30～100 dB 和 1～30 秒。人声确认后停录计时仍为 5 秒。已使用 [配套 C3](https://github.com/Yang-xy-svg/Bean-ESP32-C3/tree/bean-v0.5.3) 和 [自有 AudioAPP](https://github.com/Yang-xy-svg/AudioAPP/tree/bean-v0.5.3) 的设备只需更新 STM32。旧 App 的重启提示可能仍显示恢复默认值，重连后可读回当前设置。
+
+Keil 编译结果为 0 错误、0 警告，41 组主控电脑测试和双芯片协议测试通过。归档版本的实板灯效、功耗和断电保存仍待验证。
+
+对应的 BeanU585.hex 的 SHA-256 为 `4D33DD9943F6AA644ADDE07AD66A678ACD8A73620CC4078328F0D65145CBDCA6`。
 
 ---
 
-# STM32-Bean · 录音豆 R5.3
+以下为历史版本说明。
 
 ## STM32 主控正式版 · stm32-v0.5.2
 

@@ -160,7 +160,9 @@ int main(int argc, char **argv)
     extern void test_disk_format(int exfat);
     extern void test_disk_remove(void);
     extern void check_a4(void);
+    test_disk_remove();
     assert(!recorder_mount() && !command("REC_ON"));
+    assert(!command("VAD_DB:60") && threshold_db==100);
     check_status("\"sdcard\":\"NONE\"");
     recorder_frame(samples,105,true,false);
     assert(!recording && sd_error);

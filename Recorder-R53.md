@@ -23,7 +23,7 @@
 | 功能 | U1 STM32U585RIT6 | 连接与方向 |
 |---|---|---|
 | 按键、保持 | PA0、PA1 | SW1 经 Q1 低有效。复位入口将 PA1 拉高 |
-| 工作、录音 | PA8、PA9 | D2 绿、D3 红，高电平点亮。绿灯开机亮一次，确认充电时每 2.56 秒呼吸一次，配对时优先显示验证码，正常手动关机前短闪两次。红灯录音时亮，暂停时灭 |
+| 工作、录音 | PA8、PA9 | D2 绿、D3 红，高电平点亮。开机后绿灯常亮，确认充电时每 2.56 秒呼吸一次，配对时优先显示验证码，正常手动关机前短闪两次。红灯录音时亮，暂停时灭 |
 | 麦克风时钟 | PB3 AF3、PB2 | PB3 输出 ADF1_CCK0，PB2 保持高阻 |
 | 麦克风数据 | PB4 AF3、PB1 | ADF1_SDI0 持续采集，监听和录音共用。PB1 保持高阻 |
 | eMMC 数据 | PC8、PC9、PC10、PC11 | SDMMC1 D0～D3，AF12 |
@@ -47,6 +47,6 @@ J3 与麦克风小板 J4 按 1 至 4 同号连接，依次为 3V3、CLK、GND、
 - `vdda_mv` 采用 STM32 出厂内部参考校准值，`battery_mv` 按板上 1∶1 分压换算。结合 `battery_adc_errors`、`vbus_present`、`charge_stat` 观察，按[电量与保护说明](BeanU585/README.md#电量供电与复位策略)完成实板校准及故障注入。临界低电时如仍有正常充电则等待恢复，其余情况在松键后释放保持。
 - [首次配对](BeanC3/README.md#首次配对与低功耗)看 PA8 绿灯，短闪一至九次表示对应数字，长亮一次表示 0，按六组输入。PA9 仍表示录音。检查 C3 日志中的 Y2 选用情况，分别测安静监听、BLE 已连接、录音及入仓同步的电流。
 - 关机后重启检查 `time_state`。0 为未校时，1 为从 eMMC 恢复的估计值，2 为本次启动已校时。U1 的 VBAT 与系统一起断电，Y2 位于 C3。重新连接手机后发送 `13` 校准实际日期。
-- 默认声控阈值 75 dB。自动录音前 5 秒未确认人声则删除本次临时文件，确认人声或手动接管则保留开头。只在允许录音的环境中进行实测。验收时对照录音时长、暂停与保存、按键关机、重新上电读取和手机文件下载，测试均需使用真实 PCB。
+- 声控阈值和人声确认窗口默认 75 dB、5 秒。用自有 AudioAPP 应用新值后断电重启，在手机重连前核对 `threshold_db` 和 `voice_window_seconds`。在设定窗口内未确认人声则删除本次临时文件，确认人声或手动接管则保留开头。只在允许录音的环境中进行实测。验收时对照录音时长、暂停与保存、按键关机、重新上电读取和手机文件下载，测试均需使用真实 PCB。
 
 参考 [ST STM32U585 数据手册](https://www.st.com/resource/en/datasheet/stm32u585ri.pdf)、[ST MMC 驱动](https://github.com/STMicroelectronics/stm32u5xx-hal-driver/blob/main/Src/stm32u5xx_hal_mmc.c)、[Espressif 启动模式](https://docs.espressif.com/projects/esptool/en/latest/esp32c3/advanced-topics/boot-mode-selection.html)。

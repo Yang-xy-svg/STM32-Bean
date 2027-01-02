@@ -105,6 +105,10 @@ static int spi_slave_get_trans_result(int host,spi_slave_transaction_t **done,un
 
 void check_transport(void)
 {
+    // Acknowledging a threshold update requires writable recorder storage.
+    extern void test_disk_format(int exfat);
+    test_disk_format(0);
+    assert(recorder_mount());
     bridge_init();
     const uint8_t cmd[]="VAD_DB:80";
     uint8_t json[VALUE_MAX];

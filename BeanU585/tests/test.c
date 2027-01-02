@@ -13,6 +13,7 @@
 #undef isnan
 #endif
 #include <math.h>
+#include "dialogue.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -22,19 +23,19 @@ extern void test_disk_format(int exfat);
 static void check_green_light(void)
 {
     uint8_t code[4],out[VALUE_MAX];
-    assert(recorder_pair_light(0,false));
-    assert(recorder_pair_light(29,false));
-    assert(!recorder_pair_light(30,false));
-    assert(!recorder_pair_light(UINT32_MAX,false));
-    assert(!recorder_pair_light(0,false)); // counter wrap is not a new boot
+    assert(recorder_green_duty(0,true)==GREEN_PWM_TICKS);
+    assert(recorder_green_duty(30,true)==GREEN_PWM_TICKS);
+    assert(recorder_green_duty(UINT32_MAX,true)==GREEN_PWM_TICKS);
+    assert(recorder_green_duty(0,true)==GREEN_PWM_TICKS);
+    assert(!recorder_green_duty(1,false)); // Watch override for measurement
     put32(code,123456);
     assert(recorder_request(BEAN_PAIR,code,sizeof code,out)==1 && !out[0]);
-    assert(!recorder_pair_light(100,true)); // pairing overrides steady green
-    assert(recorder_pair_light(125,false));
-    assert(!recorder_pair_light(132,true));
+    assert(!recorder_green_duty(100,true)); // pairing overrides steady green
+    assert(recorder_green_duty(125,true)==GREEN_PWM_TICKS);
+    assert(!recorder_green_duty(132,true));
     recorder_pair_clear();
-    assert(!recorder_pair_light(133,false) && recorder_pair_light(134,true));
-    puts("PASS: one startup pulse, wraparound, green passkey priority and idle off");
+    assert(recorder_green_duty(133,true)==GREEN_PWM_TICKS);
+    puts("PASS: steady power LED at startup, counter wrap and after pairing");
 }
 
 static void check_charge_light(void)
@@ -42,34 +43,34 @@ static void check_charge_light(void)
     uint8_t code[4],out[VALUE_MAX];
     for (unsigned i=0;i<40;i++) {
         power_inputs(i,true,3); // input present, charger idle
-        assert(!recorder_green_duty(i,false));
+        assert(recorder_green_duty(i,true)==GREEN_PWM_TICKS);
     }
     for (unsigned i=40;i<64;i++) {
         power_inputs(i,true,1);
-        assert(!recorder_green_duty(i,false)); // still debouncing
+        assert(recorder_green_duty(i,true)==GREEN_PWM_TICKS); // still debouncing
     }
     power_inputs(64,true,1);
-    unsigned dim=recorder_green_duty(64,false);
+    unsigned dim=recorder_green_duty(64,true);
     assert(dim>0 && dim<GREEN_PWM_TICKS/100);
     unsigned last=dim;
     for (unsigned i=1;i<=128;i++) {
-        unsigned duty=recorder_green_duty(64+i,false);
+        unsigned duty=recorder_green_duty(64+i,true);
         assert(duty>=dim && duty<GREEN_PWM_TICKS);
         assert(i<=64 ? duty>=last : duty<=last);
         if (i==64) assert(duty>GREEN_PWM_TICKS*3/4);
         assert(duty==recorder_green_duty(64+i,false)); // repeated SPI polls
         last=duty;
     }
-    assert(last==dim && recorder_green_duty(193,true)==GREEN_PWM_TICKS);
-    assert(recorder_green_duty(194,false)==dim);
+    assert(last==dim && recorder_green_duty(193,true)<GREEN_PWM_TICKS);
+    assert(recorder_green_duty(194,true)<GREEN_PWM_TICKS);
     put32(code,123456);
     assert(recorder_request(BEAN_PAIR,code,sizeof code,out)==1 && !out[0]);
-    assert(!recorder_green_duty(200,false));
+    assert(!recorder_green_duty(200,true));
     assert(recorder_green_duty(225,false)==GREEN_PWM_TICKS);
-    assert(!recorder_green_duty(232,false)); // inter-digit gap stays dark
-    assert(recorder_green_duty(1600,false)==dim); // timeout resumes fading
+    assert(!recorder_green_duty(232,true)); // inter-digit gap stays dark
+    assert(recorder_green_duty(1600,true)==dim); // timeout resumes fading
     power_inputs(1601,true,3);
-    assert(!recorder_green_duty(1601,false)); // end of charge
+    assert(recorder_green_duty(1601,true)==GREEN_PWM_TICKS); // end of charge
     for (unsigned i=1602;i<=1626;i++) power_inputs(i,true,1);
     assert(recorder_green_duty(1626,false)==dim);
     power_inputs(1627,true,2);
@@ -78,7 +79,9 @@ static void check_charge_light(void)
     assert(recorder_green_duty(UINT32_MAX-63u,false)==dim);
     assert(recorder_green_duty(0,false)>GREEN_PWM_TICKS*3/4);
     power_inputs(1653,false,1);
-    assert(!recorder_green_duty(1,false)); // unplug even with stale STAT
+    assert(recorder_green_duty(1,true)==GREEN_PWM_TICKS); // unplug even with stale STAT
+    for (unsigned i=1654;i<1666;i++) power_inputs(i,true,2);
+    assert(power_should_stop() && !recorder_green_duty(1666,true));
     power_init();
     power_voltage(3800);
     puts("PASS: charge-only breathing, fade cycle, pairing override, wrap, fault and unplug");
@@ -391,6 +394,94 @@ static void assert_no_captures(void)
     assert(f_closedir(&dir)==FR_OK);
 }
 
+static bool write_settings(uint8_t db,uint8_t seconds)
+{
+    uint8_t set[]={BEAN_VAD,'B','V',1,db,seconds},out[VALUE_MAX];
+    size_t n=recorder_request(BEAN_A4,set,sizeof set,out);
+    if (n==1 && out[0]) return false;
+    assert(n==3 && !out[0] && out[1]==db && out[2]==seconds);
+    return true;
+}
+
+static void reload_settings(unsigned db,unsigned seconds)
+{
+    // Drop the live values before mounting the same virtual eMMC.
+    threshold_db=voice_window_seconds=0;
+    assert(recorder_mount());
+    uint8_t get[]={BEAN_VAD,'B','V',1},out[VALUE_MAX];
+    assert(recorder_request(BEAN_A4,get,sizeof get,out)==3 && !out[0]);
+    assert(threshold_db==db && voice_window_seconds==seconds);
+    assert(out[1]==db && out[2]==seconds);
+}
+
+static void check_saved_settings(int exfat)
+{
+    extern void test_disk_fail_next_sync(void);
+    extern void test_disk_cut_after(int successful_writes);
+    test_disk_format(exfat);
+    reload_settings(75,5);
+    unsigned writes=test_write_calls;
+    assert(!write_settings(29,8) && !write_settings(65,31));
+    assert(write_settings(75,5) && test_write_calls==writes);
+    assert(write_settings(65,8) && recorder_shutdown());
+    reload_settings(65,8);
+    writes=test_write_calls;
+    assert(write_settings(65,8) && test_write_calls==writes);
+    assert(control("REC_ON"));
+    assert(!write_settings(40,10) && !control("VAD_DB:40"));
+    pause_recording();
+    assert(!write_settings(40,10) && !control("VAD_DB:40"));
+    assert(control("REC_OFF"));
+    power_voltage(0);
+    writes=test_write_calls;
+    assert(!write_settings(40,10) && test_write_calls==writes);
+    power_voltage(3800);
+    reload_settings(65,8);
+    assert(control("VAD_DB:70")); // legacy interface keeps the window
+    reload_settings(70,8);
+    assert(write_settings(30,30));
+    reload_settings(30,30);
+    uint8_t list[]={5,1},out[VALUE_MAX];
+    assert(recorder_request(BEAN_A4,list,sizeof list,out)==1 && out[0]==1);
+    // Corrupt the newest slot without changing its size or version.
+    FIL f;
+    UINT n;
+    uint8_t other=60;
+    assert(f_open(&f,"0:/BEAN/VAD1.BIN",FA_WRITE)==FR_OK);
+    assert(f_lseek(&f,8)==FR_OK && f_write(&f,&other,1,&n)==FR_OK && n==1);
+    assert(f_close(&f)==FR_OK);
+    reload_settings(70,8);
+    test_disk_fail_next_sync();
+    assert(!write_settings(85,7) && threshold_db==70 && voice_window_seconds==8);
+    reload_settings(70,8);
+    assert(write_settings(100,1));
+    reload_settings(100,1);
+    // Interrupt each write of an update. The two values must never mix.
+    writes=test_write_calls;
+    assert(write_settings(55,22));
+    unsigned calls=test_write_calls-writes;
+    assert(calls>=2);
+    for (unsigned i=0;i<calls;i++) {
+        test_disk_format(exfat);
+        reload_settings(75,5);
+        assert(write_settings(65,8) && write_settings(100,1));
+        test_disk_cut_after((int)i);
+        assert(!write_settings(55,22));
+        assert(threshold_db==100 && voice_window_seconds==1);
+        test_disk_cut_after(-1);
+        test_disk_restore();
+        threshold_db=voice_window_seconds=0;
+        assert(recorder_mount());
+        // A cut after the final data write can lose only the ACK.
+        assert((threshold_db==100 && voice_window_seconds==1) ||
+               (threshold_db==55 && voice_window_seconds==22));
+    }
+    test_disk_format(exfat);
+    reload_settings(75,5);
+    printf("PASS: %s VAD persistence, CRC fallback, failed sync and %u power cuts\n",
+           exfat ? "exFAT":"FAT32",calls);
+}
+
 static void check_adjustable_window(void)
 {
     test_disk_format(0);
@@ -569,12 +660,12 @@ static void check_dock_recording(int exfat)
 
     // Record manually through end-of-charge. Even loud input stays manual.
     for (int i=0;i<6;i++) key_tick(i<3,true);
-    assert(recording && recorded_samples==320 && recorder_green_duty(310,false)>0);
+    assert(recording && recorded_samples==320 && recorder_green_duty(310,true)>0);
     for (unsigned i=310;i<610;i++) {
         power_inputs(i,true,3);
         key_tick(false,false);
     }
-    assert(recording && recorded_samples==301*320 && !recorder_green_duty(610,false));
+    assert(recording && recorded_samples==301*320 && recorder_green_duty(610,true)==GREEN_PWM_TICKS);
     for (int i=0;i<6;i++) key_tick(i<3,true);
     assert(!recording && !sd_error);
     only_wav(path,306*320);
@@ -845,7 +936,16 @@ static void check_segments(int automatic)
             assert(f_read(&f,marker,2,&got)==FR_OK && got==2 && f_close(&f)==FR_OK);
             // Step after an hour of silence. The first three FIR taps are
             // -1,20,26. A history reset would incorrectly yield 1234 here.
-            assert(((unsigned)marker[0]+256u*marker[1])==2);
+            Decimator ref={0};
+            int32_t zero[3]={0},step[3]={1234*65536,1234*65536,1234*65536};
+            decimate3(&ref,zero);
+            float frame[DIALOGUE_FRAME];
+            for (unsigned j=0;j<DIALOGUE_FRAME;j++) frame[j]=decimate3(&ref,step);
+            assert(fabsf(frame[0]-1234.0f*45/32768)<0.0001f);
+            Dialogue state;
+            dialogue_reset(&state);
+            dialogue_process(&state,frame);
+            assert(((unsigned)marker[0]+256u*marker[1])==(uint16_t)dialogue_sample(frame[0]));
         }
         req[1]=0;
         assert(++files<=2);
@@ -1055,7 +1155,7 @@ static void check_decimation(void)
         for (unsigned j=0;j<1600;++j) {
             for (unsigned k=0;k<3;++k)
                 triplet[k]=(int32_t)(20000*sin(6.283185307179586*freqs[f]*(3*j+k)/48000))*65536;
-            int y=decimate3(&d,triplet);
+            float y=decimate3(&d,triplet);
             if (j>=160) energy+=(double)y*y;
         }
         double rms=sqrt(energy/1440);
@@ -1067,8 +1167,13 @@ static void check_decimation(void)
     assert(decimate3(&d,triplet)==INT16_MIN);
     for (unsigned i=0;i<3;i++) triplet[i]=INT32_MAX;
     d.primed=false;
-    assert(decimate3(&d,triplet)==INT16_MAX);
-    puts("PASS: 48->16 kHz FIR, DC/saturation, -60 dB stop band and wraparound");
+    assert(decimate3(&d,triplet)==8388607.0f/256);
+    for (int sign=-1;sign<=1;sign+=2) {
+        for (unsigned i=0;i<3;i++) triplet[i]=sign*256;
+        d.primed=false;
+        assert(decimate3(&d,triplet)==sign/256.0f);
+    }
+    puts("PASS: 48->16 kHz FIR, 24-bit input, -60 dB stop band and wraparound");
 }
 
 static void check_list_expiry(int exfat)
@@ -1239,6 +1344,48 @@ static void check_clock(void)
     puts("PASS: time checkpoint, interrupted write, damaged slot fallback and phone override");
 }
 
+// Integer cycles per frame, sampled at the file rate.
+static float dialogue_tone(unsigned hz,float amplitude)
+{
+    float frame[DIALOGUE_FRAME],energy=0;
+    Dialogue state;
+    dialogue_reset(&state);
+    for (unsigned k=0;k<50;k++) {
+        for (unsigned i=0;i<DIALOGUE_FRAME;i++)
+            frame[i]=roundf(amplitude*sinf(6.2831853f*hz*i/IMA_RATE));
+        dialogue_process(&state,frame);
+    }
+    for (unsigned i=0;i<DIALOGUE_FRAME;i++) energy+=frame[i]*frame[i];
+    return sqrtf(energy/DIALOGUE_FRAME);
+}
+
+static void check_dialogue(void)
+{
+    float weak=dialogue_tone(500,24),strong=dialogue_tone(500,240);
+    assert(weak>3500 && strong>weak && strong<2*weak);
+    assert(dialogue_tone(500,16)>2600);
+    assert(dialogue_tone(500,4)<250);
+    assert(dialogue_tone(50,24)<weak/5);
+    assert(dialogue_tone(2400,24)>weak*1.1f);
+    Dialogue state;
+    dialogue_reset(&state);
+    float frame[DIALOGUE_FRAME]={0};
+    for (unsigned n=0;n<20;n++) {
+        for (unsigned i=0;i<DIALOGUE_FRAME;i++) frame[i]=(i&1) ? -16 : 16;
+        dialogue_process(&state,frame);
+    }
+    assert(state.gain>200);
+    for (unsigned i=0;i<DIALOGUE_FRAME;i++) frame[i]=(i&1) ? -32768 : 32767;
+    dialogue_process(&state,frame);
+    for (unsigned i=0;i<DIALOGUE_FRAME;i++)
+        assert(isfinite(frame[i]) && fabsf(frame[i])<=24500.0f);
+    dialogue_reset(&state);
+    memset(frame,0,sizeof frame);
+    dialogue_process(&state,frame);
+    for (unsigned i=0;i<DIALOGUE_FRAME;i++) assert(dialogue_sample(frame[i])==0);
+    puts("PASS: dialogue gain, rumble rejection, presence, overload safety and reset");
+}
+
 int main(int argc, char **argv)
 {
     power_init();
@@ -1264,6 +1411,7 @@ int main(int argc, char **argv)
     check_adc_guards();
     check_power_matrix();
     check_decimation();
+    check_dialogue();
     check_clock();
     check_list_expiry(0);
     check_list_expiry(1);
@@ -1319,6 +1467,8 @@ int main(int argc, char **argv)
     assert_no_captures();
     puts("PASS: 6 s sustained chord, one rejection at 5 s, no WAV or TMP after remount");
     check_auto_timeouts();
+    check_saved_settings(0);
+    check_saved_settings(1);
     check_adjustable_window();
     check_key_takeover();
     check_voice_files(0);
